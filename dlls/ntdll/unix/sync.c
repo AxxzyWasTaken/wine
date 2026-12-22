@@ -2468,10 +2468,7 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 }
 
 
-/******************************************************************
- *		NtYieldExecution (NTDLL.@)
- */
-NTSTATUS WINAPI NtYieldExecution(void)
+NTSTATUS yield_once(void)
 {
 #ifdef HAVE_SCHED_YIELD
 #ifdef RUSAGE_THREAD
@@ -2489,6 +2486,45 @@ NTSTATUS WINAPI NtYieldExecution(void)
 #else
     return STATUS_NO_YIELD_PERFORMED;
 #endif
+}
+
+
+/******************************************************************
+ *		NtYieldExecution (NTDLL.@)
+ */
+NTSTATUS WINAPI NtYieldExecution(void)
+{
+#if defined(__linux__) && defined(__aarch64__) && defined(HAVE_SCHED_YIELD)
+    static __thread ULONGLONG last;
+    static __thread unsigned int streak;
+    ULONGLONG now = monotonic_counter();
+
+    /* Count only tightly spaced explicit yields. Wine ticks are 100 ns. */
+    if (now - last >= TICKSPERSEC / 10000) streak = 0;
+    last = now;
+    if (streak < 32)
+        ++streak;
+    else
+    {
+        struct timespec delay = { 0, 0 };
+
+        if (streak < 36) delay.tv_nsec = 50000;
+        else if (streak < 40) delay.tv_nsec = 200000;
+        else if (streak < 48) delay.tv_nsec = 500000;
+        else delay.tv_nsec = 1000000;
+        if (streak < 48) ++streak;
+
+        /* A completed sleep already yielded. Exclude our delay from the
+         * next gap and let an interrupted sleep fall through without retry. */
+        if (!nanosleep( &delay, NULL ))
+        {
+            last = monotonic_counter();
+            return STATUS_SUCCESS;
+        }
+        streak = 0;
+    }
+#endif
+    return yield_once();
 }
 
 
@@ -2530,10 +2566,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             when = now.QuadPart - when;
         }
 
-        /* Note that we yield after establishing the desired timeout, but
-           we only care about the result of the yield for zero timeouts */
-        status = NtYieldExecution();
-        if (!when) return status;
+        if (!when) return NtYieldExecution();
+        yield_once();
 
         for (;;)
         {
