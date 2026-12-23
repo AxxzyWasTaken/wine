@@ -2567,7 +2567,9 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         }
 
         if (!when) return NtYieldExecution();
-        yield_once();
+#ifdef HAVE_SCHED_YIELD
+        sched_yield();
+#endif
 
         for (;;)
         {
