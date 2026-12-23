@@ -3558,9 +3558,13 @@ C_ASSERT( sizeof(union tid_alert_entry) == 128 );
 #ifndef HWCAP2_ECV
 #define HWCAP2_ECV (1UL << 19)
 #endif
+#ifndef HWCAP2_WFXT
+#define HWCAP2_WFXT (1UL << 31)
+#endif
 
 static LONG alert_spin_init_state;
 static BOOL alert_spin_use_ecv;
+static BOOL alert_spin_use_wfxt;
 static ULONGLONG alert_spin_cntfrq;
 static ULONG alert_spin_min_ticks;
 static ULONG alert_spin_max_ticks;
@@ -3580,10 +3584,10 @@ static inline ULONGLONG alert_spin_read_cntfrq( void )
     return freq;
 }
 
-static inline ULONGLONG alert_spin_read_cnt( void )
+static inline ULONGLONG alert_spin_read_cnt_fast( BOOL use_ecv )
 {
     ULONGLONG cnt;
-    if (__builtin_expect( alert_spin_use_ecv, 1 ))
+    if (__builtin_expect( use_ecv, 1 ))
         __asm__ volatile( "mrs %0, s3_3_c14_c0_6" : "=r"(cnt) );
     else
         __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r"(cnt) );
@@ -3604,7 +3608,9 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
 
     {
         const char *env = getenv( "WINE_ALERT_SPIN_US" );
+        const char *wfxt_env = getenv( "WINE_ALERT_WFXT" );
         unsigned long spin_us = 10;
+        unsigned long hwcap2 = getauxval( AT_HWCAP2 );
         long ncpus = sysconf( _SC_NPROCESSORS_ONLN );
         ULONGLONG freq = alert_spin_read_cntfrq();
 
@@ -3623,7 +3629,8 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
         if (spin_us > 250) spin_us = 250;
 
         alert_spin_cntfrq = freq;
-        alert_spin_use_ecv = !!(getauxval( AT_HWCAP2 ) & HWCAP2_ECV);
+        alert_spin_use_ecv = !!(hwcap2 & HWCAP2_ECV);
+        alert_spin_use_wfxt = !!(hwcap2 & HWCAP2_WFXT) && !(wfxt_env && *wfxt_env && atoi( wfxt_env ) == 0);
 
         if (spin_us > 0 && freq > 0 && ncpus > 2 && !alert_simulate_sched_quantum)
         {
@@ -3712,27 +3719,41 @@ static BOOL is_alert_tid_valid( HANDLE tid )
     return block_idx < ARRAY_SIZE(tid_alert_blocks);
 }
 
+static union tid_alert_entry * __attribute__((noinline, cold)) alloc_tid_alert_block( unsigned int block_idx )
+{
+    static const size_t size = TID_ALERT_BLOCK_SIZE * sizeof(union tid_alert_entry);
+    union tid_alert_entry *expected = NULL;
+    void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+
+    if (ptr == MAP_FAILED) return NULL;
+    if (!__atomic_compare_exchange_n( &tid_alert_blocks[block_idx], &expected, ptr, FALSE,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+    {
+        munmap( ptr, size ); /* someone beat us to it */
+        return expected;
+    }
+    return ptr;
+}
+
 static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
 {
     unsigned int block_idx, idx = handle_to_index( tid, &block_idx );
-    union tid_alert_entry *entry;
+    union tid_alert_entry *block, *entry;
 
-    if (block_idx >= ARRAY_SIZE(tid_alert_blocks))
+    if (__builtin_expect( block_idx >= ARRAY_SIZE(tid_alert_blocks), 0 ))
     {
         FIXME( "tid %p is too high\n", tid );
         return NULL;
     }
 
-    if (!tid_alert_blocks[block_idx])
+    block = __atomic_load_n( &tid_alert_blocks[block_idx], __ATOMIC_ACQUIRE );
+    if (__builtin_expect( !block, 0 ))
     {
-        static const size_t size = TID_ALERT_BLOCK_SIZE * sizeof(union tid_alert_entry);
-        void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
-        if (ptr == MAP_FAILED) return NULL;
-        if (InterlockedCompareExchangePointer( (void **)&tid_alert_blocks[block_idx], ptr, NULL ))
-            munmap( ptr, size ); /* someone beat us to it */
+        block = alloc_tid_alert_block( block_idx );
+        if (!block) return NULL;
     }
 
-    entry = &tid_alert_blocks[block_idx][idx % TID_ALERT_BLOCK_SIZE];
+    entry = &block[idx];
 
 #ifdef USE_FUTEX
     return entry;
@@ -3869,12 +3890,18 @@ static LONGLONG update_timeout( ULONGLONG end )
  */
 NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
 {
-    union tid_alert_entry *entry = get_tid_alert_entry( NtCurrentTeb()->ClientId.UniqueThread );
+    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
+    union tid_alert_entry *entry = thread_data->alert_entry;
     BOOL waited = FALSE;
 
     TRACE( "%p %s\n", address, debugstr_timeout( timeout ) );
 
-    if (!entry) return STATUS_INVALID_CID;
+    if (__builtin_expect( !entry, 0 ))
+    {
+        entry = get_tid_alert_entry( NtCurrentTeb()->ClientId.UniqueThread );
+        if (!entry) return STATUS_INVALID_CID;
+        thread_data->alert_entry = entry;
+    }
 
 #ifdef USE_FUTEX
     {
@@ -3897,13 +3924,16 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                 end = get_absolute_timeout( timeout );
         }
 
-        /* Fast path: already alerted (0 spins, do not perturb history) */
-        expected = 1;
-        if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
-                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
-            return STATUS_ALERTED;
+        /* Fast path: avoid RMW when not alerted (0 spins, do not perturb history) */
+        if (__atomic_load_n( futex, __ATOMIC_ACQUIRE ) == 1)
+        {
+            expected = 1;
+            if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                return STATUS_ALERTED;
+        }
 
-        if (expected == 0 && timeout && !timeout->QuadPart)
+        if (timeout && !timeout->QuadPart)
         {
 #if defined(__aarch64__) && defined(__linux__)
             entry->f.spin_ticks = 0;
@@ -3914,7 +3944,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         }
 
 #if defined(__aarch64__) && defined(__linux__)
-        if (max_ticks > 0 && expected == 0 && entry->f.spin_ticks > 0)
+        if (max_ticks > 0 && entry->f.spin_ticks > 0)
         {
             ULONG budget = entry->f.spin_ticks;
 
@@ -3933,7 +3963,6 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 
             if (budget > 0)
             {
-                struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
                 LONG max_spinners = alert_spin_max_spinners;
                 LONG active = __atomic_load_n( &alert_active_spinners.count, __ATOMIC_RELAXED );
                 BOOL acquired_slot = FALSE;
@@ -3951,43 +3980,86 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 
                 if (acquired_slot)
                 {
-                    enter_ts = alert_spin_read_cnt();
+                    BOOL use_ecv = alert_spin_use_ecv;
+                    BOOL saw_alert = FALSE;
+
+                    enter_ts = alert_spin_read_cnt_fast( use_ecv );
                     have_enter_ts = TRUE;
                     spun = TRUE;
 
-                    do
+                    if (__builtin_expect( alert_spin_use_wfxt, 1 ))
                     {
-                        if (__atomic_load_n( futex, __ATOMIC_ACQUIRE ) == 1) break;
-                        __asm__ volatile( "isb\n\tisb\n\tisb\n\tisb" );
-                    } while (alert_spin_read_cnt() - enter_ts < budget);
+                        ULONGLONG deadline = enter_ts + budget;
+
+                        for (;;)
+                        {
+                            unsigned int val;
+                            __asm__ __volatile__(
+                                "ldaxr %w0, [%1]"
+                                : "=&r"(val)
+                                : "r"(futex)
+                                : "memory" );
+                            if (val == 1)
+                            {
+                                __asm__ __volatile__( "clrex" ::: "memory" );
+                                saw_alert = TRUE;
+                                break;
+                            }
+                            if (alert_spin_read_cnt_fast( use_ecv ) - enter_ts >= budget)
+                            {
+                                __asm__ __volatile__( "clrex" ::: "memory" );
+                                break;
+                            }
+                            /* WFET <deadline>: msr s0_3_c1_c0_0, Xt */
+                            __asm__ __volatile__( "msr s0_3_c1_c0_0, %0" : : "r"(deadline) : "memory" );
+                        }
+                    }
+                    else
+                    {
+                        do
+                        {
+                            if (__atomic_load_n( futex, __ATOMIC_ACQUIRE ) == 1)
+                            {
+                                saw_alert = TRUE;
+                                break;
+                            }
+                            __asm__ volatile( "isb\n\tisb\n\tisb\n\tisb" );
+                        } while (alert_spin_read_cnt_fast( use_ecv ) - enter_ts < budget);
+                    }
 
                     if (__atomic_exchange_n( &thread_data->alert_spinning, 0, __ATOMIC_RELAXED ))
                         __atomic_fetch_sub( &alert_active_spinners.count, 1, __ATOMIC_RELAXED );
 
-                    expected = 1;
-                    if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
-                                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
+                    if (saw_alert)
                     {
-                        ULONGLONG wait_ticks = alert_spin_read_cnt() - enter_ts;
-                        ULONG wt = wait_ticks > max_ticks ? max_ticks : (ULONG)wait_ticks;
-                        ULONG ewma = entry->f.ewma_ticks ? ((entry->f.ewma_ticks * 3 + wt) >> 2) : wt;
-                        ULONG next_spin = ewma * 2;
+                        expected = 1;
+                        if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                        {
+                            ULONGLONG wait_ticks = alert_spin_read_cnt_fast( use_ecv ) - enter_ts;
+                            ULONG wt = wait_ticks > max_ticks ? max_ticks : (ULONG)wait_ticks;
+                            ULONG ewma = entry->f.ewma_ticks ? ((entry->f.ewma_ticks * 3 + wt) >> 2) : wt;
+                            ULONG next_spin = ewma * 2;
 
-                        if (next_spin < alert_spin_min_ticks) next_spin = alert_spin_min_ticks;
-                        if (next_spin > max_ticks) next_spin = max_ticks;
-                        entry->f.ewma_ticks = ewma;
-                        entry->f.spin_ticks = next_spin;
-                        entry->f.miss_streak = 0;
-                        entry->f.cooldown = 0;
-                        return STATUS_ALERTED;
+                            if (next_spin < alert_spin_min_ticks) next_spin = alert_spin_min_ticks;
+                            if (next_spin > max_ticks) next_spin = max_ticks;
+                            entry->f.ewma_ticks = ewma;
+                            entry->f.spin_ticks = next_spin;
+                            entry->f.miss_streak = 0;
+                            entry->f.cooldown = 0;
+                            return STATUS_ALERTED;
+                        }
                     }
 
                     if (timeout && update_timeout( end ) == 0)
                     {
-                        expected = 1;
-                        if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
-                                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
-                            return STATUS_ALERTED;
+                        if (__atomic_load_n( futex, __ATOMIC_ACQUIRE ) == 1)
+                        {
+                            expected = 1;
+                            if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                                return STATUS_ALERTED;
+                        }
                         entry->f.spin_ticks = 0;
                         entry->f.ewma_ticks = 0;
                         entry->f.miss_streak = 0;
@@ -3999,32 +4071,48 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 
         if (max_ticks > 0 && !have_enter_ts)
         {
-            enter_ts = alert_spin_read_cnt();
+            enter_ts = alert_spin_read_cnt_fast( alert_spin_use_ecv );
             have_enter_ts = TRUE;
         }
 #endif
 
         for (;;)
         {
-            expected = 1;
-            if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
-                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
-                break;
-
-            if (expected == 0)
+            if (!waited)
             {
-                if (timeout && !timeout->QuadPart)
-                {
-#if defined(__aarch64__) && defined(__linux__)
-                    entry->f.spin_ticks = 0;
-                    entry->f.ewma_ticks = 0;
-                    entry->f.miss_streak = 0;
-#endif
-                    return STATUS_TIMEOUT;
-                }
+                expected = 0;
                 if (!__atomic_compare_exchange_n( futex, &expected, 2, FALSE,
                                                   __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
+                {
+                    if (expected == 1)
+                    {
+                        if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                            break;
+                        continue;
+                    }
+                    if (expected != 2) continue;
+                }
+            }
+            else
+            {
+                LONG val = __atomic_load_n( futex, __ATOMIC_ACQUIRE );
+
+                if (val == 1)
+                {
+                    expected = 1;
+                    if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                        break;
                     continue;
+                }
+                if (val == 0)
+                {
+                    expected = 0;
+                    if (!__atomic_compare_exchange_n( futex, &expected, 2, FALSE,
+                                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
+                        continue;
+                }
             }
 
             if (timeout)
@@ -4039,8 +4127,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             else
                 ret = futex_wait( futex, 2, NULL );
 
-            if (!timeout || timeout->QuadPart)
-                waited = TRUE;
+            waited = TRUE;
 
             if (futex_wait_timedout( ret ))
             {
@@ -4061,7 +4148,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 #if defined(__aarch64__) && defined(__linux__)
         if (have_enter_ts && max_ticks > 0)
         {
-            ULONGLONG total_wait = alert_spin_read_cnt() - enter_ts;
+            ULONGLONG total_wait = alert_spin_read_cnt_fast( alert_spin_use_ecv ) - enter_ts;
 
             if (total_wait >= alert_spin_short_wake_ticks)
             {
