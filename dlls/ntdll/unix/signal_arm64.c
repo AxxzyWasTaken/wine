@@ -1621,6 +1621,9 @@ struct emulation_return_target
     ULONG64 sp;
 };
 C_ASSERT( sizeof(struct emulation_return_target) == 16 );
+C_ASSERT( offsetof(struct syscall_frame, x[18]) == 0x90 );
+C_ASSERT( offsetof(struct syscall_frame, fpcr) == 0x128 );
+C_ASSERT( offsetof(struct syscall_frame, fpsr) == 0x12c );
 
 struct emulation_return_target prepare_emulation_return( struct syscall_frame *frame );
 
@@ -1935,7 +1938,17 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "ret x16\n"
 
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_emulation_return") ":\n\t"
-                   "mov x16, x0\n\t"
+                   "ldr w17, [sp, #0x128]\n\t"  /* frame->fpcr */
+                   "mrs x16, FPCR\n\t"
+                   "cmp w16, w17\n\t"
+                   "b.eq 1f\n\t"
+                   "msr FPCR, x17\n"
+                   "1:\tldr w17, [sp, #0x12c]\n\t" /* frame->fpsr */
+                   "mrs x16, FPSR\n\t"
+                   "cmp w16, w17\n\t"
+                   "b.eq 2f\n\t"
+                   "msr FPSR, x17\n"
+                   "2:\tmov x16, x0\n\t"
                    "ldr x18, [sp, #0x90]\n\t"   /* frame->x[18] */
                    "mov sp, x1\n\t"
                    "ret x16\n"
