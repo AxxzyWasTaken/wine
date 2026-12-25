@@ -68,6 +68,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 struct arm64_thread_data
 {
     BOOL suspend_pending;
+    unsigned int suspend_seq;
 };
 
 C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -871,7 +872,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
 
     frame->sp = (ULONG64)stack;
     frame->pc = (ULONG64)pKiUserApcDispatcher;
-    frame->restore_flags |= CONTEXT_CONTROL;
+    frame->restore_flags = (frame->restore_flags | CONTEXT_CONTROL) & ~RESTORE_FLAGS_EMULATION;
     syscall_frame_fixup_for_fastpath( frame );
     return status;
 }
@@ -905,7 +906,7 @@ NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context
 
     frame->pc = (ULONG64)pKiUserExceptionDispatcher;
     frame->sp = (ULONG64)stack;
-    frame->restore_flags |= CONTEXT_CONTROL;
+    frame->restore_flags = (frame->restore_flags | CONTEXT_CONTROL) & ~RESTORE_FLAGS_EMULATION;
     syscall_frame_fixup_for_fastpath( frame );
     return status;
 }
@@ -1457,6 +1458,8 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     }
     else if (is_inside_syscall( SP_sig(sigcontext) ))
     {
+        struct arm64_thread_data *arm64_data = arm64_thread_data();
+        __atomic_store_n( &arm64_data->suspend_seq, arm64_data->suspend_seq + 1, __ATOMIC_RELAXED );
         context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
         NtGetContextThread( GetCurrentThread(), &context );
         wait_suspend( &context );
@@ -1610,6 +1613,82 @@ void syscall_dispatcher_return_slowpath(void)
     raise( SIGUSR2 );
 }
 
+
+struct emulation_return_target
+{
+    ULONG64 pc;
+    ULONG64 sp;
+};
+C_ASSERT( sizeof(struct emulation_return_target) == 16 );
+
+struct emulation_return_target prepare_emulation_return( struct syscall_frame *frame );
+
+/***********************************************************************
+ *           prepare_emulation_return
+ *
+ * Prepare a direct userspace return to KiUserEmulationDispatcher without
+ * taking SIGUSR2. Returns {0, 0} to fall back to raise(SIGUSR2) whenever
+ * the target context or stack requires signal-handler handling.
+ */
+struct emulation_return_target prepare_emulation_return( struct syscall_frame *frame )
+{
+    struct emulation_return_target ret = { 0, 0 };
+    TEB *teb = NtCurrentTeb();
+    CHPE_V2_CPU_AREA_INFO *chpe = teb->ChpeV2CpuAreaInfo;
+    struct arm64_thread_data *arm64_data = arm64_thread_data();
+
+    if (!pKiUserEmulationDispatcher || !chpe || !chpe->SuspendDoorbell) return ret;
+    if (frame->x[18] != (ULONG_PTR)teb) return ret;
+
+    for (;;)
+    {
+        unsigned int seq = __atomic_load_n( &arm64_data->suspend_seq, __ATOMIC_RELAXED );
+        CONTEXT *user_context;
+
+        __atomic_signal_fence( __ATOMIC_ACQUIRE );
+        if (!is_emulated_code( frame->pc )) break;
+        if (frame->sp < sizeof(CONTEXT)) break;
+        user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+        if ((ULONG_PTR)user_context < (ULONG_PTR)teb->Tib.StackLimit ||
+            (ULONG_PTR)(user_context + 1) > (ULONG_PTR)teb->Tib.StackBase)
+            break;
+
+        user_context->ContextFlags = CONTEXT_FULL;
+        if (NtGetContextThread( GetCurrentThread(), user_context )) break;
+
+        __atomic_signal_fence( __ATOMIC_RELEASE );
+        __atomic_store_n( &chpe->InSimulation, 1, __ATOMIC_RELEASE );
+        __atomic_signal_fence( __ATOMIC_SEQ_CST );
+
+        if (__atomic_load_n( &arm64_data->suspend_seq, __ATOMIC_RELAXED ) == seq)
+        {
+            frame->restore_flags = 0;
+            ret.pc = (ULONG64)pKiUserEmulationDispatcher;
+            ret.sp = (ULONG64)user_context;
+            return ret;
+        }
+
+        __atomic_store_n( &chpe->InSimulation, 0, __ATOMIC_RELEASE );
+        __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    }
+
+    if (arm64_data->suspend_pending && !chpe->InSyscallCallback && !chpe->InSimulation)
+    {
+        sigset_t old_set;
+        CONTEXT context;
+
+        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+        *chpe->SuspendDoorbell = 0;
+        arm64_data->suspend_pending = FALSE;
+        context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+        NtGetContextThread( GetCurrentThread(), &context );
+        wait_suspend( &context );
+        NtSetContextThread( GetCurrentThread(), &context );
+        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+    }
+    return ret;
+}
+
 /***********************************************************************
  *           init_syscall_frame
  */
@@ -1670,6 +1749,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
     frame->pc    = (ULONG64)pLdrInitializeThunk;
     frame->x[0]  = (ULONG64)ctx;
     frame->x[18] = (ULONG64)teb;
+    frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     syscall_frame_fixup_for_fastpath( frame );
 
     pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
@@ -1799,6 +1879,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
+                   "mov x0, sp\n\t"
+                   "bl " __ASM_NAME("prepare_emulation_return") "\n\t"
+                   "cbnz x0, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_emulation_return") "\n\t"
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
                    "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
@@ -1848,6 +1931,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    /* switch to user stack */
                    "mov sp, x17\n\t"
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") ":\n\t"
+                   "ret x16\n"
+
+                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_emulation_return") ":\n\t"
+                   "mov x16, x0\n\t"
+                   "ldr x18, [sp, #0x90]\n\t"   /* frame->x[18] */
+                   "mov sp, x1\n\t"
                    "ret x16\n"
 
                    __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
