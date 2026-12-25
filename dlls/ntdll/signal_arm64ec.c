@@ -672,10 +672,133 @@ NTSTATUS SYSCALL_API NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE
     return status;
 }
 
+static BOOL try_fast_continue_emulation( const ARM64EC_NT_CONTEXT *src, NTSTATUS *status )
+{
+    CHPE_V2_CPU_AREA_INFO *cpu_area;
+    struct xcontext *dst;
+    const YMMCONTEXT *ymm = NULL;
+    XSTATE *dst_xs;
+    ULONG64 enabled_avx, fpcsr;
+    UINT64 cur_fpcr, cur_fpsr;
+    UINT target_fpcr, target_fpsr;
+
+    if (!src || !pBeginSimulation) return FALSE;
+    if ((src->ContextFlags & CONTEXT_AMD64_FULL) != CONTEXT_AMD64_FULL) return FALSE;
+    if ((src->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS) return FALSE;
+    if (!highest_user_address || src->Pc > highest_user_address ||
+        !NtCurrentTeb()->Peb->EcCodeBitMap || RtlIsEcCode( src->Pc ))
+        return FALSE;
+
+    cpu_area = get_arm64ec_cpu_area();
+    if (!cpu_area || !cpu_area->ContextAmd64 || !cpu_area->SuspendDoorbell) return FALSE;
+    if (cpu_area->InSimulation || cpu_area->InSyscallCallback) return FALSE;
+    if (__atomic_load_n( cpu_area->SuspendDoorbell, __ATOMIC_ACQUIRE )) return FALSE;
+
+    dst = (struct xcontext *)cpu_area->ContextAmd64;
+    if ((ULONG_PTR)src + sizeof(*dst) > (ULONG_PTR)dst &&
+        (ULONG_PTR)src < (ULONG_PTR)dst + sizeof(*dst))
+        return FALSE;
+
+    enabled_avx = XSTATE_MASK_AVX & RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX );
+    if ((src->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+    {
+        const CONTEXT_EX *context_ex = (const CONTEXT_EX *)(src + 1);
+        const XSTATE *xstate = (const XSTATE *)((const char *)context_ex + context_ex->XState.Offset);
+
+        if (context_ex->XState.Length < sizeof(XSAVE_AREA_HEADER) || context_ex->XState.Length > sizeof(*xstate))
+        {
+            *status = STATUS_INVALID_PARAMETER;
+            return TRUE;
+        }
+        if (xstate->Mask & enabled_avx)
+        {
+            if (context_ex->XState.Length == sizeof(*xstate))
+            {
+                if ((ULONG_PTR)xstate + sizeof(*xstate) > (ULONG_PTR)dst &&
+                    (ULONG_PTR)xstate < (ULONG_PTR)dst + sizeof(*dst))
+                    return FALSE;
+                ymm = &xstate->YmmContext;
+            }
+            else
+            {
+                *status = STATUS_BUFFER_OVERFLOW;
+                return TRUE;
+            }
+        }
+    }
+    else if (enabled_avx)
+    {
+        /* Without CONTEXT_AMD64_XSTATE, ctx_flags_x64_to_arm() omits
+         * CONTEXT_ARM64_FLOATING_POINT_HIGH so NtSetContextThread preserves
+         * live upper YMM state; fall back rather than zeroing dst_xs->YmmContext. */
+        return FALSE;
+    }
+
+    dst_xs = (XSTATE *)(((ULONG_PTR)dst->xs + 63) & ~63ull);
+    dst->c_ex.Legacy.Length = sizeof(CONTEXT);
+    dst->c_ex.Legacy.Offset = -(LONG)sizeof(CONTEXT);
+    dst->c_ex.XState.Length = sizeof(*dst_xs);
+    dst->c_ex.XState.Offset = (char *)dst_xs - (char *)&dst->c_ex;
+    dst->c_ex.All.Offset = dst->c_ex.Legacy.Offset;
+    dst->c_ex.All.Length = sizeof(CONTEXT) + dst->c_ex.XState.Offset + dst->c_ex.XState.Length;
+
+    dst_xs->Mask = enabled_avx;
+    dst_xs->CompactionMask = 0;
+    memset( dst_xs->Reserved, 0, sizeof(dst_xs->Reserved) );
+    if (ymm) memcpy( &dst_xs->YmmContext, ymm, sizeof(*ymm) );
+    else if (enabled_avx) memset( &dst_xs->YmmContext, 0, sizeof(dst_xs->YmmContext) );
+
+    fpcsr = mxcsr_to_fpcsr( src->AMD64_MxCsr );
+    target_fpcr = (UINT)fpcsr;
+    target_fpsr = (UINT)(fpcsr >> 32);
+
+    memset( &dst->c, 0, sizeof(dst->c) );
+    dst->c.ContextFlags = CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE;
+    dst->c.AMD64_SegCs  = 0x33;
+    dst->c.AMD64_SegDs  = 0x2b;
+    dst->c.AMD64_SegEs  = 0x2b;
+    dst->c.AMD64_SegFs  = 0x53;
+    dst->c.AMD64_SegGs  = 0x2b;
+    dst->c.AMD64_SegSs  = 0x2b;
+    dst->c.AMD64_EFlags = cpsr_to_eflags( eflags_to_cpsr( src->AMD64_EFlags ) );
+    dst->c.AMD64_MxCsr  = dst->c.AMD64_MxCsr_copy = fpcsr_to_mxcsr( target_fpcr, target_fpsr );
+
+    memcpy( &dst->c.X8, &src->X8,
+            offsetof(ARM64EC_NT_CONTEXT, Pc) + sizeof(dst->c.Pc) - offsetof(ARM64EC_NT_CONTEXT, X8) );
+
+    dst->c.Lr  = src->Lr;  dst->c.X16_0 = src->X16_0;
+    dst->c.X6  = src->X6;  dst->c.X16_1 = src->X16_1;
+    dst->c.X7  = src->X7;  dst->c.X16_2 = src->X16_2;
+    dst->c.X9  = src->X9;  dst->c.X16_3 = src->X16_3;
+    dst->c.X10 = src->X10; dst->c.X17_0 = src->X17_0;
+    dst->c.X11 = src->X11; dst->c.X17_1 = src->X17_1;
+    dst->c.X12 = src->X12; dst->c.X17_2 = src->X17_2;
+    dst->c.X15 = src->X15; dst->c.X17_3 = src->X17_3;
+
+    memcpy( dst->c.V, src->V, sizeof(dst->c.V) );
+
+    __asm__ __volatile__( "mrs %0, fpcr; mrs %1, fpsr" : "=r" (cur_fpcr), "=r" (cur_fpsr) );
+    if (cur_fpcr != (UINT64)target_fpcr)
+        __asm__ __volatile__( "msr fpcr, %0" :: "r" ((UINT64)target_fpcr) );
+    if (cur_fpsr != (UINT64)target_fpsr)
+        __asm__ __volatile__( "msr fpsr, %0" :: "r" ((UINT64)target_fpsr) );
+
+    __atomic_signal_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &cpu_area->InSimulation, 1, __ATOMIC_RELEASE );
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+
+    pBeginSimulation();
+    *status = STATUS_SUCCESS;
+    return TRUE;
+}
+
 NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
 {
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
+
+    if (!alertable && try_fast_continue_emulation( (const ARM64EC_NT_CONTEXT *)context, &status ))
+        return status;
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtContinue( &arm_ctx, alertable );
@@ -685,6 +808,9 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
 {
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
+
+    if (!args && try_fast_continue_emulation( (const ARM64EC_NT_CONTEXT *)context, &status ))
+        return status;
 
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtContinueEx( &arm_ctx, args );
