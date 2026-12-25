@@ -410,7 +410,11 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     {
         args.timeout = ~(__u64)0;
     }
-    else if (timeout->QuadPart <= 0)
+    else if (!timeout->QuadPart)
+    {
+        args.timeout = 0;
+    }
+    else if (timeout->QuadPart < 0)
     {
         clock_gettime( CLOCK_MONOTONIC, &now );
         args.timeout = ((ULONGLONG)now.tv_sec * NSECPERSEC) + now.tv_nsec + (-timeout->QuadPart * 100);
@@ -566,7 +570,6 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
     struct inproc_sync *cache;
-    int refcount;
 
     /* don't cache pseudo-handles; waiting on them is pointless anyway */
     if (is_pseudo_handle( handle )) return sync;
@@ -579,19 +582,19 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
 
     if (!inproc_sync_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
+        if (!entry) __atomic_store_n( &inproc_sync_cache[0], inproc_sync_cache_initial_block, __ATOMIC_RELEASE );
         else
         {
             static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
             void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
             if (ptr == MAP_FAILED) return sync;
-            inproc_sync_cache[entry] = ptr;
+            __atomic_store_n( &inproc_sync_cache[entry], ptr, __ATOMIC_RELEASE );
         }
     }
 
     cache = &inproc_sync_cache[entry][idx];
 
-    if (InterlockedCompareExchange( &cache->refcount, 0, 0 ))
+    if (__atomic_load_n( &cache->refcount, __ATOMIC_ACQUIRE ))
     {
         /* The handle is currently being used for another object (i.e. it was
          * closed and then reused, but some thread is waiting on the old handle
@@ -605,10 +608,9 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
     cache->type = sync->type;
     cache->closed = sync->closed;
     /* Make sure we set the other members before the refcount; this store needs
-     * release semantics [paired with the load in get_cached_inproc_sync()].
+     * release semantics [paired with the acquire CAS in get_cached_inproc_sync()].
      * Set the refcount to 2 (one for the handle, one for the caller). */
-    refcount = InterlockedExchange( &cache->refcount, 2 );
-    assert( !refcount );
+    __atomic_store_n( &cache->refcount, 2, __ATOMIC_RELEASE );
 
     assert( sync->refcount == 1 );
     memset( sync, 0, sizeof(*sync) );
@@ -619,12 +621,11 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
 /* returns the previous value */
 static inline LONG interlocked_inc_if_nonzero( LONG *dest )
 {
-    LONG val, tmp;
-    for (val = *dest;; val = tmp)
-    {
-        if (!val || (tmp = InterlockedCompareExchange( dest, val + 1, val )) == val)
-            break;
-    }
+    LONG val = __atomic_load_n( dest, __ATOMIC_RELAXED );
+
+    while (val && !__atomic_compare_exchange_n( dest, &val, val + 1, 1,
+                                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+        ;
     return val;
 }
 
@@ -633,20 +634,26 @@ static void release_inproc_sync( struct inproc_sync *sync )
     /* save the fd now; as soon as the refcount hits 0 we cannot
      * access the cache anymore */
     int fd = sync->fd;
-    LONG ref = InterlockedDecrement( &sync->refcount );
+    LONG ref = __atomic_sub_fetch( &sync->refcount, 1, __ATOMIC_RELEASE );
 
     assert( ref >= 0 );
-    if (!ref) close( fd );
+    if (!ref)
+    {
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
+        close( fd );
+    }
 }
 
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
-    struct inproc_sync *cache;
+    struct inproc_sync *block, *cache;
 
-    if (entry >= INPROC_SYNC_CACHE_ENTRIES || !inproc_sync_cache[entry]) return NULL;
+    if (entry >= INPROC_SYNC_CACHE_ENTRIES ||
+        !(block = __atomic_load_n( &inproc_sync_cache[entry], __ATOMIC_ACQUIRE )))
+        return NULL;
 
-    cache = &inproc_sync_cache[entry][idx];
+    cache = &block[idx];
 
     /* this load needs acquire semantics [paired with the store in
      * cache_inproc_sync()] */
