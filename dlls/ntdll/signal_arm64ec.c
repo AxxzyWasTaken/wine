@@ -712,13 +712,26 @@ static BOOL try_fast_continue_emulation( const ARM64EC_NT_CONTEXT *src, NTSTATUS
         }
         if (xstate->Mask & enabled_avx)
         {
-            if (context_ex->XState.Length == sizeof(*xstate)) ymm = &xstate->YmmContext;
+            if (context_ex->XState.Length == sizeof(*xstate))
+            {
+                if ((ULONG_PTR)xstate + sizeof(*xstate) > (ULONG_PTR)dst &&
+                    (ULONG_PTR)xstate < (ULONG_PTR)dst + sizeof(*dst))
+                    return FALSE;
+                ymm = &xstate->YmmContext;
+            }
             else
             {
                 *status = STATUS_BUFFER_OVERFLOW;
                 return TRUE;
             }
         }
+    }
+    else if (enabled_avx)
+    {
+        /* Without CONTEXT_AMD64_XSTATE, ctx_flags_x64_to_arm() omits
+         * CONTEXT_ARM64_FLOATING_POINT_HIGH so NtSetContextThread preserves
+         * live upper YMM state; fall back rather than zeroing dst_xs->YmmContext. */
+        return FALSE;
     }
 
     dst_xs = (XSTATE *)(((ULONG_PTR)dst->xs + 63) & ~63ull);
