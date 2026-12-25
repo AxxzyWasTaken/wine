@@ -138,6 +138,10 @@ static void simulate_sched_quantum(void)
     usleep(0);
 }
 
+C_ASSERT( (FSYNC_REF_MASK & FSYNC_WAITER_MASK) == 0 );
+C_ASSERT( (FSYNC_REF_MASK | FSYNC_WAITER_MASK) == 0xffffffffu );
+C_ASSERT( MAXIMUM_WAIT_OBJECTS <= 64 );
+
 static inline int futex_wait_multiple( const struct futex_waitv *futexes,
         int count, const struct timespec64 *end, clockid_t clock_id )
 {
@@ -147,9 +151,62 @@ static inline int futex_wait_multiple( const struct futex_waitv *futexes,
         return syscall( __NR_futex_waitv, futexes, count, 0, NULL, 0 );
 }
 
+static inline int futex_wait_single( int *addr, int val, const struct timespec64 *end, clockid_t clock_id )
+{
+#if defined(FUTEX_WAIT_BITSET) && defined(FUTEX_BITSET_MATCH_ANY) && defined(FUTEX_CLOCK_REALTIME)
+    if (sizeof(time_t) == sizeof(long long))
+    {
+        int op = (end && clock_id == CLOCK_REALTIME)
+                 ? (FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME)
+                 : FUTEX_WAIT_BITSET;
+        return syscall( __NR_futex, addr, op, val, end, NULL, FUTEX_BITSET_MATCH_ANY );
+    }
+#endif
+    {
+        struct futex_waitv waitv;
+        futex_vector_set( &waitv, addr, val );
+        return futex_wait_multiple( &waitv, 1, end, clock_id );
+    }
+}
+
 static inline int futex_wake( int *addr, int val )
 {
     return syscall( __NR_futex, addr, 1, val, NULL, 0, 0 );
+}
+
+static inline void fsync_wake_if_waiters( int *futex_addr, int *shm )
+{
+    if (__atomic_load_n( (uint32_t *)&shm[2], __ATOMIC_SEQ_CST ) & FSYNC_WAITER_MASK)
+        futex_wake( futex_addr, INT_MAX );
+}
+
+/* Register current thread as an active futex waiter on shm[2].
+ * Establishes a SEQ_CST barrier so the caller's subsequent state re-check
+ * is ordered after registration (paired with SEQ_CST state update + SEQ_CST
+ * load of shm[2] in fsync_wake_if_waiters).
+ * Returns TRUE if caller incremented the waiter count and must decrement it
+ * on exit, or FALSE if the sticky overflow bit is latched. */
+static inline BOOL fsync_add_waiter( int *shm )
+{
+    uint32_t cur = __atomic_load_n( (uint32_t *)&shm[2], __ATOMIC_RELAXED );
+
+    for (;;)
+    {
+        uint32_t waiters, next;
+
+        if (cur & FSYNC_WAITER_OVERFLOW)
+        {
+            __atomic_thread_fence( __ATOMIC_SEQ_CST );
+            return FALSE;
+        }
+        waiters = cur & FSYNC_WAITER_MASK;
+        next = (waiters == (FSYNC_WAITER_OVERFLOW - FSYNC_WAITER_ONE))
+               ? (cur | FSYNC_WAITER_OVERFLOW)
+               : (cur + FSYNC_WAITER_ONE);
+        if (__atomic_compare_exchange_n( (uint32_t *)&shm[2], &cur, next, 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
+            return !(next & FSYNC_WAITER_OVERFLOW);
+    }
 }
 
 struct fsync
@@ -187,12 +244,13 @@ C_ASSERT(sizeof(struct mutex) == 16);
 
 static char shm_name[29];
 static int shm_fd;
-static volatile void *shm_addrs[8192];
+static void *shm_addrs[8192];
 
 static void *get_shm( unsigned int idx )
 {
-    int entry  = (idx * 16) / FSYNC_SHM_PAGE_SIZE;
-    int offset = (idx * 16) % FSYNC_SHM_PAGE_SIZE;
+    unsigned int entry  = idx / (FSYNC_SHM_PAGE_SIZE / 16);
+    unsigned int offset = (idx % (FSYNC_SHM_PAGE_SIZE / 16)) * 16;
+    void *base;
 
     if (entry >= ARRAY_SIZE(shm_addrs))
     {
@@ -201,21 +259,27 @@ static void *get_shm( unsigned int idx )
         return NULL;
     }
 
-    if (!shm_addrs[entry])
+    if (!(base = __atomic_load_n( &shm_addrs[entry], __ATOMIC_ACQUIRE )))
     {
+        void *expected = NULL;
         void *addr = mmap( NULL, FSYNC_SHM_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd,
                            (off_t)entry * FSYNC_SHM_PAGE_SIZE );
         if (addr == (void *)-1)
-            ERR("Failed to map page %d (offset %s).\n", entry,
+            ERR("Failed to map page %u (offset %s).\n", entry,
                  wine_dbgstr_longlong((off_t)entry * FSYNC_SHM_PAGE_SIZE));
 
-        TRACE("Mapping page %d at %p.\n", entry, addr);
+        TRACE("Mapping page %u at %p.\n", entry, addr);
 
-        if (__sync_val_compare_and_swap( &shm_addrs[entry], 0, addr ))
+        if (!__atomic_compare_exchange_n( &shm_addrs[entry], &expected, addr, 0,
+                                          __ATOMIC_RELEASE, __ATOMIC_ACQUIRE ))
+        {
             munmap( addr, FSYNC_SHM_PAGE_SIZE ); /* someone beat us to it */
+            base = expected;
+        }
+        else base = addr;
     }
 
-    return (char *)shm_addrs[entry] + offset;
+    return (char *)base + offset;
 }
 
 /* We'd like lookup to be fast. To that end, we use a static list indexed by handle.
@@ -252,6 +316,8 @@ static void add_to_list( HANDLE handle, enum fsync_type type, unsigned int shm_i
     UINT_PTR entry, idx = handle_to_index( handle, &entry );
     struct fsync_cache cache;
 
+    struct fsync_cache *block;
+
     if (is_pseudo_handle( handle )) return;
 
     if (entry >= FSYNC_LIST_ENTRIES)
@@ -260,29 +326,39 @@ static void add_to_list( HANDLE handle, enum fsync_type type, unsigned int shm_i
         return;
     }
 
-    if (!fsync_list[entry])  /* do we need to allocate a new block of entries? */
+    if (!(block = __atomic_load_n( &fsync_list[entry], __ATOMIC_ACQUIRE )))  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) fsync_list[0] = fsync_list_initial_block;
+        if (!entry)
+        {
+            block = fsync_list_initial_block;
+            __atomic_store_n( &fsync_list[0], block, __ATOMIC_RELEASE );
+        }
         else
         {
+            struct fsync_cache *expected = NULL;
             void *ptr = anon_mmap_alloc( FSYNC_LIST_BLOCK_SIZE * sizeof(*fsync_list[entry]),
                                          PROT_READ | PROT_WRITE );
             if (ptr == MAP_FAILED) return;
-            if (__sync_val_compare_and_swap( &fsync_list[entry], NULL, ptr ))
+            if (!__atomic_compare_exchange_n( &fsync_list[entry], &expected, ptr, 0,
+                                              __ATOMIC_RELEASE, __ATOMIC_ACQUIRE ))
+            {
                 munmap( ptr, FSYNC_LIST_BLOCK_SIZE * sizeof(*fsync_list[entry]) );
+                block = expected;
+            }
+            else block = ptr;
         }
     }
 
     cache.type = type;
     cache.shm_idx = shm_idx;
-    __atomic_store_n( (UINT64 *)&fsync_list[entry][idx], *(UINT64 *)&cache, __ATOMIC_SEQ_CST );
+    __atomic_store_n( (UINT64 *)&block[idx], *(UINT64 *)&cache, __ATOMIC_RELEASE );
 }
 
-static void grab_object( struct fsync *obj )
+static inline uint32_t grab_object( struct fsync *obj )
 {
-    int *shm = obj->shm;
+    uint32_t *shm = obj->shm;
 
-    __atomic_add_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
+    return __atomic_add_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
 }
 
 static unsigned int shm_index_from_shm( char *shm )
@@ -291,9 +367,10 @@ static unsigned int shm_index_from_shm( char *shm )
 
     for (i = 0; i < ARRAY_SIZE(shm_addrs); ++i)
     {
-        if (shm >= (char *)shm_addrs[i] && shm < (char *)shm_addrs[i] + FSYNC_SHM_PAGE_SIZE)
+        char *base = __atomic_load_n( &shm_addrs[i], __ATOMIC_ACQUIRE );
+        if (base && shm >= base && shm < base + FSYNC_SHM_PAGE_SIZE)
         {
-            idx_offset = (shm - (char *)shm_addrs[i]) / 16;
+            idx_offset = (shm - base) / 16;
             return i * (FSYNC_SHM_PAGE_SIZE / 16) + idx_offset;
         }
     }
@@ -302,57 +379,71 @@ static unsigned int shm_index_from_shm( char *shm )
     return ~0u;
 }
 
-static void put_object( struct fsync *obj )
+static void put_object_internal( struct fsync *obj, BOOL clear_pid, BOOL remove_waiter )
 {
     int *shm = obj->shm;
+    uint32_t cur;
 
-    if (__atomic_load_n( &shm[2], __ATOMIC_SEQ_CST ) == 1)
+    if (clear_pid)
+        __sync_val_compare_and_swap( &shm[3], current_pid, 0 );
+
+    cur = __atomic_load_n( (uint32_t *)&shm[2], __ATOMIC_RELAXED );
+    for (;;)
     {
-        /* We are holding the last reference, it should be released on server so shm idx get freed. */
-        SERVER_START_REQ( fsync_free_shm_idx )
+        uint32_t sub = (remove_waiter && !(cur & FSYNC_WAITER_OVERFLOW)) ? FSYNC_WAITER_ONE : 0;
+
+        if ((cur & FSYNC_REF_MASK) > 1)
         {
-            req->shm_idx = shm_index_from_shm( obj->shm );
-            wine_server_call( req );
+            if (__atomic_compare_exchange_n( (uint32_t *)&shm[2], &cur, cur - 1 - sub, 1,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED ))
+                return;
         }
-        SERVER_END_REQ;
-        shm_index_from_shm( obj->shm );
-    }
-    else
-    {
-        __atomic_sub_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
+        else
+        {
+            if (sub && !__atomic_compare_exchange_n( (uint32_t *)&shm[2], &cur, cur - sub, 1,
+                                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED ))
+                continue;
+            /* We are holding the last reference, it should be released on server so shm idx get freed. */
+            SERVER_START_REQ( fsync_free_shm_idx )
+            {
+                req->shm_idx = shm_index_from_shm( obj->shm );
+                wine_server_call( req );
+            }
+            SERVER_END_REQ;
+            return;
+        }
     }
 }
 
-static void put_object_from_wait( struct fsync *obj )
+static inline void put_object( struct fsync *obj )
 {
-    int *shm = obj->shm;
-
-    __sync_val_compare_and_swap( &shm[3], current_pid, 0 );
-    put_object( obj );
+    put_object_internal( obj, FALSE, FALSE );
 }
 
 static BOOL get_cached_object( HANDLE handle, struct fsync *obj )
 {
     UINT_PTR entry, idx = handle_to_index( handle, &entry );
-    struct fsync_cache cache;
+    struct fsync_cache *block, cache;
+    uint32_t ref;
 
-    if (entry >= FSYNC_LIST_ENTRIES || !fsync_list[entry]) return FALSE;
+    if (entry >= FSYNC_LIST_ENTRIES || !(block = __atomic_load_n( &fsync_list[entry], __ATOMIC_ACQUIRE )))
+        return FALSE;
 
 again:
-    *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST );
+    *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&block[idx], __ATOMIC_ACQUIRE );
 
     if (!cache.type || !cache.shm_idx) return FALSE;
 
     obj->type = cache.type;
     obj->shm = get_shm( cache.shm_idx );
-    grab_object( obj );
-    if (((int *)obj->shm)[2] < 2 ||
-        *(UINT64 *)&cache != __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ))
+    ref = grab_object( obj );
+    if ((ref & FSYNC_REF_MASK) < 2 ||
+        *(UINT64 *)&cache != __atomic_load_n( (UINT64 *)&block[idx], __ATOMIC_SEQ_CST ))
     {
         /* This check does not strictly guarantee that we avoid the potential race but is supposed to greatly
          * reduce the probability of that. */
-        FIXME( "Cache changed while getting object, handle %p, shm_idx %d, refcount %d.\n",
-               handle, cache.shm_idx, ((int *)obj->shm)[2] );
+        FIXME( "Cache changed while getting object, handle %p, shm_idx %d, refcount %u.\n",
+               handle, cache.shm_idx, ref & FSYNC_REF_MASK );
         put_object( obj );
         goto again;
     }
@@ -413,36 +504,43 @@ static NTSTATUS get_object( HANDLE handle, struct fsync *obj )
     return ret;
 }
 
-static NTSTATUS get_object_for_wait( HANDLE handle, struct fsync *obj, int *prev_pid )
+static NTSTATUS get_object_for_wait( HANDLE handle, struct fsync *obj, int *prev_pid, BOOL record_pid )
 {
     NTSTATUS ret;
-    int *shm;
 
     if ((ret = get_object( handle, obj ))) return ret;
 
-    shm = obj->shm;
-    /* Give wineserver a chance to cleanup shm index if the process
-     * is killed while we are waiting on the object. */
-    if (fsync_yield_to_waiters)
-        *prev_pid = __atomic_exchange_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
+    if (record_pid)
+    {
+        int *shm = obj->shm;
+        /* Give wineserver a chance to cleanup shm index if the process
+         * is killed while we are waiting on the object. */
+        if (fsync_yield_to_waiters)
+            *prev_pid = __atomic_exchange_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
+        else
+            __atomic_store_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
+    }
     else
-        __atomic_store_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
+    {
+        *prev_pid = 0;
+    }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS fsync_close( HANDLE handle )
 {
     UINT_PTR entry, idx = handle_to_index( handle, &entry );
+    struct fsync_cache *block;
 
     TRACE( "%p.\n", handle );
 
-    if (entry < FSYNC_LIST_ENTRIES && fsync_list[entry])
+    if (entry < FSYNC_LIST_ENTRIES && (block = __atomic_load_n( &fsync_list[entry], __ATOMIC_ACQUIRE )))
     {
         struct fsync_cache cache;
 
         cache.type = 0;
         cache.shm_idx = 0;
-        *(UINT64 *)&cache = __atomic_exchange_n( (UINT64 *)&fsync_list[entry][idx],
+        *(UINT64 *)&cache = __atomic_exchange_n( (UINT64 *)&block[idx],
                                                    *(UINT64 *)&cache, __ATOMIC_SEQ_CST );
         if (cache.type) return STATUS_SUCCESS;
     }
@@ -485,32 +583,34 @@ void fsync_init( DWORD pid )
     assert( current_pid );
 }
 
-NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
+static NTSTATUS fsync_release_semaphore_obj( struct fsync *obj, ULONG count, ULONG *prev )
 {
-    struct fsync obj;
-    struct semaphore *semaphore;
+    struct semaphore *semaphore = obj->shm;
     ULONG current;
-    NTSTATUS ret;
-
-    if ((ret = get_object( handle, &obj ))) return ret;
-    semaphore = obj.shm;
 
     do
     {
-        current = semaphore->count;
+        current = __atomic_load_n( &semaphore->count, __ATOMIC_RELAXED );
         if (count + current > semaphore->max)
-        {
-            put_object( &obj );
             return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
-        }
     } while (__sync_val_compare_and_swap( &semaphore->count, current, count + current ) != current);
 
     if (prev) *prev = current;
 
-    futex_wake( &semaphore->count, INT_MAX );
-
-    put_object( &obj );
+    fsync_wake_if_waiters( &semaphore->count, obj->shm );
     return STATUS_SUCCESS;
+}
+
+NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
+{
+    struct fsync obj;
+    NTSTATUS ret;
+
+    if ((ret = get_object( handle, &obj ))) return ret;
+
+    ret = fsync_release_semaphore_obj( &obj, count, prev );
+    put_object( &obj );
+    return ret;
 }
 
 NTSTATUS fsync_query_semaphore( HANDLE handle, void *info )
@@ -530,29 +630,31 @@ NTSTATUS fsync_query_semaphore( HANDLE handle, void *info )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS fsync_set_event_obj( struct fsync *obj, LONG *prev )
+{
+    struct event *event = obj->shm;
+    LONG current;
+
+    if (obj->type != FSYNC_MANUAL_EVENT && obj->type != FSYNC_AUTO_EVENT)
+        return STATUS_OBJECT_TYPE_MISMATCH;
+
+    if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
+        fsync_wake_if_waiters( &event->signaled, obj->shm );
+
+    if (prev) *prev = current;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS fsync_set_event( HANDLE handle, LONG *prev )
 {
-    struct event *event;
     struct fsync obj;
-    LONG current;
     NTSTATUS ret;
 
     if ((ret = get_object( handle, &obj ))) return ret;
-    event = obj.shm;
 
-    if (obj.type != FSYNC_MANUAL_EVENT && obj.type != FSYNC_AUTO_EVENT)
-    {
-        put_object( &obj );
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    }
-
-    if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
-        futex_wake( &event->signaled, INT_MAX );
-
-    if (prev) *prev = current;
-
+    ret = fsync_set_event_obj( &obj, prev );
     put_object( &obj );
-    return STATUS_SUCCESS;
+    return ret;
 }
 
 NTSTATUS fsync_reset_event( HANDLE handle, LONG *prev )
@@ -578,7 +680,10 @@ NTSTATUS fsync_reset_event( HANDLE handle, LONG *prev )
         usleep( 0 );
     }
 
-    current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
+    if (!fsync_help_simulated_pulse && !__atomic_load_n( &event->signaled, __ATOMIC_ACQUIRE ))
+        current = 0;
+    else
+        current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
 
     if (prev) *prev = current;
 
@@ -606,7 +711,7 @@ NTSTATUS fsync_pulse_event( HANDLE handle, LONG *prev )
      * Unfortunately we can't really do much better. Fortunately this is rarely
      * used (and publicly deprecated). */
     if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
-        futex_wake( &event->signaled, INT_MAX );
+        fsync_wake_if_waiters( &event->signaled, obj.shm );
 
     /* Try to give other threads a chance to wake up. Hopefully erring on this
      * side is the better thing to do... */
@@ -637,31 +742,34 @@ NTSTATUS fsync_query_event( HANDLE handle, void *info )
     return STATUS_SUCCESS;
 }
 
-NTSTATUS fsync_release_mutex( HANDLE handle, LONG *prev )
+static NTSTATUS fsync_release_mutex_obj( struct fsync *obj, LONG *prev )
 {
-    struct mutex *mutex;
-    struct fsync obj;
-    NTSTATUS ret;
+    struct mutex *mutex = obj->shm;
 
-    if ((ret = get_object( handle, &obj ))) return ret;
-    mutex = obj.shm;
-
-    if (mutex->tid != GetCurrentThreadId())
-    {
-        put_object( &obj );
+    if (__atomic_load_n( &mutex->tid, __ATOMIC_RELAXED ) != GetCurrentThreadId())
         return STATUS_MUTANT_NOT_OWNED;
-    }
 
     if (prev) *prev = mutex->count;
 
     if (!--mutex->count)
     {
         __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
-        futex_wake( &mutex->tid, INT_MAX );
+        fsync_wake_if_waiters( &mutex->tid, obj->shm );
     }
 
-    put_object( &obj );
     return STATUS_SUCCESS;
+}
+
+NTSTATUS fsync_release_mutex( HANDLE handle, LONG *prev )
+{
+    struct fsync obj;
+    NTSTATUS ret;
+
+    if ((ret = get_object( handle, &obj ))) return ret;
+
+    ret = fsync_release_mutex_obj( &obj, prev );
+    put_object( &obj );
+    return ret;
 }
 
 NTSTATUS fsync_query_mutex( HANDLE handle, void *info )
@@ -700,21 +808,39 @@ static inline void try_yield_to_waiters( int prev_pid )
         usleep(0);
 }
 
+static inline int *get_apc_futex(void)
+{
+    int *apc_futex = ntdll_get_thread_data()->fsync_apc_futex;
+
+    if (!apc_futex)
+    {
+        unsigned int idx = get_inproc_alert_fd();
+
+        TRACE( "get_inproc_alert_fd() %d.\n", idx );
+        if (idx)
+        {
+            struct event *apc_event = get_shm( idx );
+            apc_futex = &apc_event->signaled;
+            ntdll_get_thread_data()->fsync_apc_futex = apc_futex;
+        }
+    }
+    return apc_futex;
+}
+
 static NTSTATUS do_single_wait( int *addr, int val, const struct timespec64 *end, clockid_t clock_id,
                                 BOOLEAN alertable )
 {
-    struct futex_waitv futexes[2];
     int ret;
-
-    futex_vector_set( &futexes[0], addr, val );
 
     if (alertable)
     {
+        struct futex_waitv futexes[2];
         int *apc_futex = ntdll_get_thread_data()->fsync_apc_futex;
 
         if (__atomic_load_n( apc_futex, __ATOMIC_SEQ_CST ))
             return STATUS_USER_APC;
 
+        futex_vector_set( &futexes[0], addr, val );
         futex_vector_set( &futexes[1], apc_futex, 0 );
 
         ret = futex_wait_multiple( futexes, 2, end, clock_id );
@@ -724,7 +850,7 @@ static NTSTATUS do_single_wait( int *addr, int val, const struct timespec64 *end
     }
     else
     {
-        ret = futex_wait_multiple( futexes, 1, end, clock_id );
+        ret = futex_wait_single( addr, val, end, clock_id );
     }
 
     if (!ret)
@@ -735,12 +861,227 @@ static NTSTATUS do_single_wait( int *addr, int val, const struct timespec64 *end
         return STATUS_PENDING;
 }
 
-static void put_objects( struct fsync *objs, unsigned int count )
+static void put_objects_internal( struct fsync *objs, unsigned int count, BOOL clear_pid, uint64_t waiter_mask )
 {
     unsigned int i;
 
     for (i = 0; i < count; ++i)
-        if (objs[i].type) put_object_from_wait( &objs[i] );
+        if (objs[i].type)
+            put_object_internal( &objs[i], clear_pid, (waiter_mask & (1ULL << i)) != 0 );
+}
+
+static NTSTATUS fsync_wait_single( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    static const LARGE_INTEGER zero = {0};
+    int current_tid = 0;
+#define CURRENT_TID (current_tid ? current_tid : (current_tid = GetCurrentThreadId()))
+    BOOL record_pid_early = fsync_yield_to_waiters || fsync_help_simulated_pulse;
+    BOOL wrote_pid = record_pid_early;
+    BOOL registered_waiter = FALSE;
+    BOOL added_waiter = FALSE;
+    BOOL waited = FALSE;
+    clockid_t clock_id = 0;
+    struct timespec64 end;
+    int prev_pid = 0;
+    struct fsync obj;
+    int *apc_futex = NULL;
+    NTSTATUS ret;
+
+    if (alertable)
+        apc_futex = get_apc_futex();
+
+    ret = get_object_for_wait( handle, &obj, &prev_pid, record_pid_early );
+    if (ret == STATUS_NOT_IMPLEMENTED)
+    {
+        WARN( "has unimplemented objects.\n" );
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (ret) return ret;
+    assert( obj.type );
+
+    while (1)
+    {
+        int *futex_addr;
+        int futex_val;
+
+        if (alertable && __atomic_load_n( apc_futex, __ATOMIC_SEQ_CST ))
+            goto userapc;
+
+        switch (obj.type)
+        {
+        case FSYNC_SEMAPHORE:
+        {
+            struct semaphore *semaphore = obj.shm;
+            int current, new;
+
+            new = __atomic_load_n( &semaphore->count, __ATOMIC_SEQ_CST );
+            if (!waited && new)
+                try_yield_to_waiters( prev_pid );
+
+            while ((current = new))
+            {
+                if ((new = __sync_val_compare_and_swap( &semaphore->count, current, current - 1 )) == current)
+                {
+                    TRACE("Woken up by handle %p [0].\n", handle);
+                    if (waited) simulate_sched_quantum();
+                    put_object_internal( &obj, wrote_pid, added_waiter );
+                    return STATUS_WAIT_0;
+                }
+            }
+            futex_addr = &semaphore->count;
+            futex_val = 0;
+            break;
+        }
+        case FSYNC_MUTEX:
+        {
+            struct mutex *mutex = obj.shm;
+            int tid = __atomic_load_n( &mutex->tid, __ATOMIC_RELAXED );
+
+            if (tid == CURRENT_TID)
+            {
+                TRACE("Woken up by handle %p [0].\n", handle);
+                mutex->count++;
+                if (waited) simulate_sched_quantum();
+                put_object_internal( &obj, wrote_pid, added_waiter );
+                return STATUS_WAIT_0;
+            }
+
+            if (!waited && !tid)
+                try_yield_to_waiters( prev_pid );
+
+            if (!(tid = __sync_val_compare_and_swap( &mutex->tid, 0, CURRENT_TID )))
+            {
+                TRACE("Woken up by handle %p [0].\n", handle);
+                mutex->count = 1;
+                if (waited) simulate_sched_quantum();
+                put_object_internal( &obj, wrote_pid, added_waiter );
+                return STATUS_WAIT_0;
+            }
+            else if (tid == ~0 && (tid = __sync_val_compare_and_swap( &mutex->tid, ~0, CURRENT_TID )) == ~0)
+            {
+                TRACE("Woken up by abandoned mutex %p [0].\n", handle);
+                mutex->count = 1;
+                put_object_internal( &obj, wrote_pid, added_waiter );
+                return STATUS_ABANDONED_WAIT_0;
+            }
+
+            if (fsync_yield_to_waiters && waited && !mutex->last_pid)
+                __sync_val_compare_and_swap( &mutex->last_pid, 0, current_pid );
+
+            futex_addr = &mutex->tid;
+            futex_val = tid;
+            break;
+        }
+        case FSYNC_AUTO_EVENT:
+        case FSYNC_AUTO_SERVER:
+        {
+            struct event *event = obj.shm;
+
+            if (__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
+            {
+                if (!waited)
+                    try_yield_to_waiters( prev_pid );
+
+                if (__sync_val_compare_and_swap( &event->signaled, 1, 0 ))
+                {
+                    if (ac_odyssey && alertable)
+                        usleep( 0 );
+
+                    TRACE("Woken up by handle %p [0].\n", handle);
+                    if (waited) simulate_sched_quantum();
+                    put_object_internal( &obj, wrote_pid, added_waiter );
+                    return STATUS_WAIT_0;
+                }
+            }
+            futex_addr = &event->signaled;
+            futex_val = 0;
+            break;
+        }
+        case FSYNC_MANUAL_EVENT:
+        case FSYNC_MANUAL_SERVER:
+        case FSYNC_QUEUE:
+        {
+            struct event *event = obj.shm;
+
+            if (__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
+            {
+                if (ac_odyssey && alertable)
+                    usleep( 0 );
+
+                TRACE("Woken up by handle %p [0].\n", handle);
+                if (waited) simulate_sched_quantum();
+                put_object_internal( &obj, wrote_pid, added_waiter );
+                return STATUS_WAIT_0;
+            }
+            futex_addr = &event->signaled;
+            futex_val = 0;
+            break;
+        }
+        default:
+            ERR("Invalid type %#x for handle %p.\n", obj.type, handle);
+            assert(0);
+            futex_addr = NULL;
+            futex_val = 0;
+            break;
+        }
+
+        if (ac_odyssey && alertable)
+            usleep( 0 );
+
+        if (timeout && !timeout->QuadPart)
+        {
+            TRACE("Wait timed out.\n");
+            put_object_internal( &obj, wrote_pid, added_waiter );
+            return STATUS_TIMEOUT;
+        }
+
+        if (!registered_waiter)
+        {
+            int *shm = obj.shm;
+
+            get_wait_end_time( &timeout, &end, &clock_id );
+            if (!wrote_pid)
+            {
+                __atomic_store_n( &shm[3], current_pid, __ATOMIC_RELAXED );
+                wrote_pid = TRUE;
+            }
+            added_waiter = fsync_add_waiter( shm );
+            registered_waiter = TRUE;
+            continue;
+        }
+
+        if (alertable)
+        {
+            NTSTATUS status = do_single_wait( futex_addr, futex_val, timeout ? &end : NULL, clock_id, TRUE );
+            if (status == STATUS_USER_APC)
+                goto userapc;
+            if (status == STATUS_TIMEOUT)
+            {
+                TRACE("Wait timed out.\n");
+                put_object_internal( &obj, wrote_pid, added_waiter );
+                return STATUS_TIMEOUT;
+            }
+        }
+        else
+        {
+            int wret = futex_wait_single( futex_addr, futex_val, timeout ? &end : NULL, clock_id );
+            if (wret == -1 && errno == ETIMEDOUT)
+            {
+                TRACE("Wait timed out.\n");
+                put_object_internal( &obj, wrote_pid, added_waiter );
+                return STATUS_TIMEOUT;
+            }
+        }
+        waited = TRUE;
+    }
+
+userapc:
+    TRACE("Woken up by user APC.\n");
+    put_object_internal( &obj, wrote_pid, added_waiter );
+    ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
+    if (ret == STATUS_TIMEOUT) ret = STATUS_USER_APC;
+    return ret;
+#undef CURRENT_TID
 }
 
 NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
@@ -754,6 +1095,10 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
     struct futex_waitv futexes[MAXIMUM_WAIT_OBJECTS + 1];
     struct fsync objs[MAXIMUM_WAIT_OBJECTS];
     int prev_pids[MAXIMUM_WAIT_OBJECTS];
+    BOOL record_pid_early = fsync_yield_to_waiters || fsync_help_simulated_pulse;
+    BOOL wrote_pid = record_pid_early;
+    BOOL registered_waiter = FALSE;
+    uint64_t waiter_mask = 0;
     int has_fsync = 0, has_server = 0;
     clockid_t clock_id = 0;
     struct timespec64 end;
@@ -762,24 +1107,18 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
     DWORD waitcount;
     int i, ret;
 
+    if (count == 1)
+        return fsync_wait_single( handles[0], alertable, timeout );
+
+    assert( count <= MAXIMUM_WAIT_OBJECTS );
+
     /* Grab the APC futex if we don't already have it. */
-    if (alertable && !ntdll_get_thread_data()->fsync_apc_futex)
-    {
-        unsigned int idx = get_inproc_alert_fd();
-
-        TRACE( "get_inproc_alert_fd() %d.\n", idx );
-        if (idx)
-        {
-            struct event *apc_event = get_shm( idx );
-            ntdll_get_thread_data()->fsync_apc_futex = &apc_event->signaled;
-        }
-    }
-
-    get_wait_end_time( &timeout, &end, &clock_id );
+    if (alertable)
+        get_apc_futex();
 
     for (i = 0; i < count; i++)
     {
-        ret = get_object_for_wait( handles[i], &objs[i], &prev_pids[i] );
+        ret = get_object_for_wait( handles[i], &objs[i], &prev_pids[i], record_pid_early );
         if (ret == STATUS_SUCCESS)
         {
             assert( objs[i].type );
@@ -793,7 +1132,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
         }
         else
         {
-            put_objects( objs, i );
+            put_objects_internal( objs, i, wrote_pid, 0 );
             return ret;
         }
     }
@@ -802,7 +1141,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
         FIXME("Can't wait on fsync and server objects at the same time!\n");
     else if (has_server)
     {
-        put_objects( objs, count );
+        put_objects_internal( objs, count, wrote_pid, 0 );
         WARN( "has unimplemented objects.\n" );
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -844,7 +1183,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                             {
                                 TRACE("Woken up by handle %p [%d].\n", handles[i], i);
                                 if (waited) simulate_sched_quantum();
-                                put_objects( objs, count );
+                                put_objects_internal( objs, count, wrote_pid, waiter_mask );
                                 return i;
                             }
                         }
@@ -854,18 +1193,18 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                     case FSYNC_MUTEX:
                     {
                         struct mutex *mutex = obj->shm;
-                        int tid;
+                        int tid = __atomic_load_n( &mutex->tid, __ATOMIC_RELAXED );
 
-                        if (mutex->tid == CURRENT_TID)
+                        if (tid == CURRENT_TID)
                         {
                             TRACE("Woken up by handle %p [%d].\n", handles[i], i);
                             mutex->count++;
                             if (waited) simulate_sched_quantum();
-                            put_objects( objs, count );
+                            put_objects_internal( objs, count, wrote_pid, waiter_mask );
                             return i;
                         }
 
-                        if (!waited && !mutex->tid)
+                        if (!waited && !tid)
                             try_yield_to_waiters(prev_pids[i]);
 
                         if (!(tid = __sync_val_compare_and_swap( &mutex->tid, 0, CURRENT_TID )))
@@ -873,14 +1212,14 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                             TRACE("Woken up by handle %p [%d].\n", handles[i], i);
                             mutex->count = 1;
                             if (waited) simulate_sched_quantum();
-                            put_objects( objs, count );
+                            put_objects_internal( objs, count, wrote_pid, waiter_mask );
                             return i;
                         }
                         else if (tid == ~0 && (tid = __sync_val_compare_and_swap( &mutex->tid, ~0, CURRENT_TID )) == ~0)
                         {
                             TRACE("Woken up by abandoned mutex %p [%d].\n", handles[i], i);
                             mutex->count = 1;
-                            put_objects( objs, count );
+                            put_objects_internal( objs, count, wrote_pid, waiter_mask );
                             return STATUS_ABANDONED_WAIT_0 + i;
                         }
 
@@ -897,18 +1236,21 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                     {
                         struct event *event = obj->shm;
 
-                        if (!waited && event->signaled)
-                            try_yield_to_waiters(prev_pids[i]);
-
-                        if (__sync_val_compare_and_swap( &event->signaled, 1, 0 ))
+                        if (__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
                         {
-                            if (ac_odyssey && alertable)
-                                usleep( 0 );
+                            if (!waited)
+                                try_yield_to_waiters(prev_pids[i]);
 
-                            TRACE("Woken up by handle %p [%d].\n", handles[i], i);
-                            if (waited) simulate_sched_quantum();
-                            put_objects( objs, count );
-                            return i;
+                            if (__sync_val_compare_and_swap( &event->signaled, 1, 0 ))
+                            {
+                                if (ac_odyssey && alertable)
+                                    usleep( 0 );
+
+                                TRACE("Woken up by handle %p [%d].\n", handles[i], i);
+                                if (waited) simulate_sched_quantum();
+                                put_objects_internal( objs, count, wrote_pid, waiter_mask );
+                                return i;
+                            }
                         }
                         futex_vector_set( &futexes[i], &event->signaled, 0 );
                         break;
@@ -926,7 +1268,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
 
                             TRACE("Woken up by handle %p [%d].\n", handles[i], i);
                             if (waited) simulate_sched_quantum();
-                            put_objects( objs, count );
+                            put_objects_internal( objs, count, wrote_pid, waiter_mask );
                             return i;
                         }
                         futex_vector_set( &futexes[i], &event->signaled, 0 );
@@ -961,8 +1303,26 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                 /* Unlike esync, we already know that we've timed out, so we
                  * can avoid a syscall. */
                 TRACE("Wait timed out.\n");
-                put_objects( objs, count );
+                put_objects_internal( objs, count, wrote_pid, waiter_mask );
                 return STATUS_TIMEOUT;
+            }
+
+            if (!registered_waiter)
+            {
+                int j;
+
+                get_wait_end_time( &timeout, &end, &clock_id );
+                for (j = 0; j < count; j++)
+                {
+                    if (!objs[j].type) continue;
+                    if (!wrote_pid)
+                        __atomic_store_n( &((int *)objs[j].shm)[3], current_pid, __ATOMIC_RELAXED );
+                    if (fsync_add_waiter( objs[j].shm ))
+                        waiter_mask |= (1ULL << j);
+                }
+                wrote_pid = TRUE;
+                registered_waiter = TRUE;
+                continue;
             }
 
             ret = futex_wait_multiple( futexes, waitcount, timeout ? &end : NULL, clock_id );
@@ -974,7 +1334,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
             if (ret == -1 && errno == ETIMEDOUT)
             {
                 TRACE("Wait timed out.\n");
-                put_objects( objs, count );
+                put_objects_internal( objs, count, wrote_pid, waiter_mask );
                 return STATUS_TIMEOUT;
             }
             else waited = TRUE;
@@ -1013,6 +1373,9 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
 tryagain:
             abandoned = FALSE;
 
+            if (alertable && __atomic_load_n( ntdll_get_thread_data()->fsync_apc_futex, __ATOMIC_SEQ_CST ))
+                goto userapc;
+
             /* First step: try to wait on each object in sequence. */
 
             for (i = 0; i < count; i++)
@@ -1023,11 +1386,34 @@ tryagain:
                 {
                     struct mutex *mutex = obj->shm;
 
-                    if (mutex->tid == CURRENT_TID)
+                    if (__atomic_load_n( &mutex->tid, __ATOMIC_RELAXED ) == CURRENT_TID)
                         continue;
 
-                    while ((current = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST )))
+                    while ((current = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST )) && current != ~0)
                     {
+                        if (timeout && !timeout->QuadPart)
+                        {
+                            TRACE("Wait timed out.\n");
+                            put_objects_internal( objs, count, wrote_pid, waiter_mask );
+                            return STATUS_TIMEOUT;
+                        }
+                        if (!registered_waiter)
+                        {
+                            int j;
+
+                            get_wait_end_time( &timeout, &end, &clock_id );
+                            for (j = 0; j < count; j++)
+                            {
+                                if (!objs[j].type) continue;
+                                if (!wrote_pid)
+                                    __atomic_store_n( &((int *)objs[j].shm)[3], current_pid, __ATOMIC_RELAXED );
+                                if (fsync_add_waiter( objs[j].shm ))
+                                    waiter_mask |= (1ULL << j);
+                            }
+                            wrote_pid = TRUE;
+                            registered_waiter = TRUE;
+                            continue;
+                        }
                         status = do_single_wait( &mutex->tid, current, timeout ? &end : NULL, clock_id, alertable );
                         if (status != STATUS_PENDING)
                             break;
@@ -1040,6 +1426,29 @@ tryagain:
 
                     while (!__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
                     {
+                        if (timeout && !timeout->QuadPart)
+                        {
+                            TRACE("Wait timed out.\n");
+                            put_objects_internal( objs, count, wrote_pid, waiter_mask );
+                            return STATUS_TIMEOUT;
+                        }
+                        if (!registered_waiter)
+                        {
+                            int j;
+
+                            get_wait_end_time( &timeout, &end, &clock_id );
+                            for (j = 0; j < count; j++)
+                            {
+                                if (!objs[j].type) continue;
+                                if (!wrote_pid)
+                                    __atomic_store_n( &((int *)objs[j].shm)[3], current_pid, __ATOMIC_RELAXED );
+                                if (fsync_add_waiter( objs[j].shm ))
+                                    waiter_mask |= (1ULL << j);
+                            }
+                            wrote_pid = TRUE;
+                            registered_waiter = TRUE;
+                            continue;
+                        }
                         status = do_single_wait( &event->signaled, 0, timeout ? &end : NULL, clock_id, alertable );
                         if (status != STATUS_PENDING)
                             break;
@@ -1049,7 +1458,7 @@ tryagain:
                 if (status == STATUS_TIMEOUT)
                 {
                     TRACE("Wait timed out.\n");
-                    put_objects( objs, count );
+                    put_objects_internal( objs, count, wrote_pid, waiter_mask );
                     return status;
                 }
                 else if (status == STATUS_USER_APC)
@@ -1144,11 +1553,11 @@ tryagain:
             if (abandoned)
             {
                 TRACE("Wait successful, but some object(s) were abandoned.\n");
-                put_objects( objs, count );
+                put_objects_internal( objs, count, wrote_pid, waiter_mask );
                 return STATUS_ABANDONED;
             }
             TRACE("Wait successful.\n");
-            put_objects( objs, count );
+            put_objects_internal( objs, count, wrote_pid, waiter_mask );
             return STATUS_SUCCESS;
 
 tooslow:
@@ -1165,12 +1574,14 @@ tooslow:
                      * mutexes, but fixing it is probably more trouble than
                      * it's worth. */
                     __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
+                    fsync_wake_if_waiters( &mutex->tid, obj->shm );
                     break;
                 }
                 case FSYNC_SEMAPHORE:
                 {
                     struct semaphore *semaphore = obj->shm;
                     __sync_fetch_and_add( &semaphore->count, 1 );
+                    fsync_wake_if_waiters( &semaphore->count, obj->shm );
                     break;
                 }
                 case FSYNC_AUTO_EVENT:
@@ -1178,6 +1589,7 @@ tooslow:
                 {
                     struct event *event = obj->shm;
                     __atomic_store_n( &event->signaled, 1, __ATOMIC_SEQ_CST );
+                    fsync_wake_if_waiters( &event->signaled, obj->shm );
                     break;
                 }
                 default:
@@ -1193,7 +1605,7 @@ tooslow:
 userapc:
     TRACE("Woken up by user APC.\n");
 
-    put_objects( objs, count );
+    put_objects_internal( objs, count, wrote_pid, waiter_mask );
 
     /* We have to make a server call anyway to get the APC to execute, so just
      * delegate down to server_wait(). */
@@ -1218,14 +1630,14 @@ NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
     switch (obj.type)
     {
     case FSYNC_SEMAPHORE:
-        ret = fsync_release_semaphore( signal, 1, NULL );
+        ret = fsync_release_semaphore_obj( &obj, 1, NULL );
         break;
     case FSYNC_AUTO_EVENT:
     case FSYNC_MANUAL_EVENT:
-        ret = fsync_set_event( signal, NULL );
+        ret = fsync_set_event_obj( &obj, NULL );
         break;
     case FSYNC_MUTEX:
-        ret = fsync_release_mutex( signal, NULL );
+        ret = fsync_release_mutex_obj( &obj, NULL );
         break;
     default:
         ret = STATUS_OBJECT_TYPE_MISMATCH;
@@ -1234,5 +1646,5 @@ NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
     put_object( &obj );
     if (ret) return ret;
 
-    return fsync_wait_objects( 1, &wait, TRUE, alertable, timeout );
+    return fsync_wait_single( wait, alertable, timeout );
 }

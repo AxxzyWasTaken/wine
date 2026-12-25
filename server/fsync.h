@@ -18,6 +18,13 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+/* Shared memory shm[2] layout: must match dlls/ntdll/unix/fsync.h. */
+#define FSYNC_REF_MASK        0x000fffffu
+#define FSYNC_WAITER_SHIFT    20
+#define FSYNC_WAITER_ONE      (1u << FSYNC_WAITER_SHIFT)
+#define FSYNC_WAITER_MASK     0xfff00000u
+#define FSYNC_WAITER_OVERFLOW 0x80000000u
+
 extern void fsync_init(void);
 extern unsigned int fsync_alloc_shm( int low, int high );
 extern void fsync_free_shm_idx( int shm_idx );
