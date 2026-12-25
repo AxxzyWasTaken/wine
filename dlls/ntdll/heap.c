@@ -249,9 +249,118 @@ C_ASSERT( BLOCK_BIN_SIZE( 0x80 ) == ~(SIZE_T)0 );
 
 /* difference between block classes and all possible validation overhead must fit into block tail_size */
 C_ASSERT( BIN_SIZE_STEP_7 + 3 * BLOCK_ALIGN <= FIELD_MAX( struct block, tail_size ) );
+C_ASSERT( BIN_SIZE_MAX / BLOCK_ALIGN <= FIELD_MAX( struct block, block_size ) );
 
 static BYTE affinity_mapping[] = {20,6,31,15,14,29,27,4,18,24,26,13,0,9,2,30,17,7,23,25,10,19,12,3,22,21,5,16,1,28,11,8};
 static LONG next_thread_affinity;
+
+/* Encoding stored in NtCurrentTeb()->HeapVirtualAffinity:
+ *   bits  0..7:  1-based affinity index (1..ARRAY_SIZE(affinity_mapping)), 0 = uninitialized
+ *   bits  8..16: 1-based per-thread process_heap LFH cache slot (1..LFH_THREAD_CACHE_COUNT), 0 = none
+ *   bit  31:     set by heap_thread_detach() so late teardown allocations do not reclaim a slot
+ */
+#define HEAP_AFFINITY_MASK     0x000000ffu
+#define HEAP_CACHE_SLOT_SHIFT  8
+#define HEAP_CACHE_SLOT_MASK   0x0001ff00u
+#define HEAP_AFFINITY_DETACHED 0x80000000u
+
+#define LFH_THREAD_CACHE_COUNT 256
+#define LFH_THREAD_CACHE_WORDS (LFH_THREAD_CACHE_COUNT / 32)
+
+C_ASSERT( ARRAY_SIZE(affinity_mapping) < HEAP_AFFINITY_MASK );
+C_ASSERT( LFH_THREAD_CACHE_COUNT <= (HEAP_CACHE_SLOT_MASK >> HEAP_CACHE_SLOT_SHIFT) );
+
+struct DECLSPEC_ALIGN(64) lfh_thread_cache
+{
+    struct group *groups[BLOCK_SIZE_BIN_COUNT];
+};
+
+static struct lfh_thread_cache lfh_thread_caches[LFH_THREAD_CACHE_COUNT];
+static LONG lfh_thread_cache_bitmap[LFH_THREAD_CACHE_WORDS];
+
+static inline LONG lfh_fetch_and_acquire( LONG *dest, LONG mask )
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_fetch_and( dest, mask, __ATOMIC_ACQUIRE );
+#else
+    return InterlockedAnd( dest, mask );
+#endif
+}
+
+static inline LONG lfh_fetch_or_release( LONG *dest, LONG mask )
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_fetch_or( dest, mask, __ATOMIC_RELEASE );
+#else
+    return InterlockedOr( dest, mask );
+#endif
+}
+
+static inline BOOL lfh_cmpxchg_release( LONG *dest, LONG expected, LONG desired )
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_compare_exchange_n( dest, &expected, desired, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
+#else
+    return InterlockedCompareExchange( dest, desired, expected ) == expected;
+#endif
+}
+
+static inline void lfh_acquire_group( LONG *dest )
+{
+#if defined(__GNUC__) || defined(__clang__)
+    (void)__atomic_load_n( dest, __ATOMIC_ACQUIRE );
+#else
+    ReadAcquire( dest );
+#endif
+}
+
+static ULONG lfh_bitmap_claim_slot( ULONG seed )
+{
+    ULONG n, start = seed % LFH_THREAD_CACHE_WORDS;
+
+    for (n = 0; n < LFH_THREAD_CACHE_WORDS; ++n)
+    {
+        ULONG word = (start + n) % LFH_THREAD_CACHE_WORDS;
+        ULONG cur = (ULONG)ReadNoFence( &lfh_thread_cache_bitmap[word] );
+
+        while (cur != ~0u)
+        {
+            ULONG bit, next;
+
+            BitScanForward( &bit, ~cur );
+            next = cur | (1u << bit);
+#if defined(__GNUC__) || defined(__clang__)
+            if (__atomic_compare_exchange_n( &lfh_thread_cache_bitmap[word], (LONG *)&cur, (LONG)next,
+                                             1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+                return word * 32 + bit + 1;
+#else
+            {
+                ULONG prev = (ULONG)InterlockedCompareExchange( &lfh_thread_cache_bitmap[word],
+                                                                (LONG)next, (LONG)cur );
+                if (prev == cur) return word * 32 + bit + 1;
+                cur = prev;
+            }
+#endif
+        }
+    }
+    return 0;
+}
+
+static void lfh_bitmap_release_slot( ULONG slot )
+{
+    ULONG idx = slot - 1;
+    LONG mask = ~(LONG)(1u << (idx & 31));
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_fetch_and( &lfh_thread_cache_bitmap[idx / 32], mask, __ATOMIC_RELEASE );
+#else
+    InterlockedAnd( &lfh_thread_cache_bitmap[idx / 32], mask );
+#endif
+}
+
+static inline ULONG heap_affinity_index( ULONG raw )
+{
+    return (raw & HEAP_AFFINITY_MASK) - 1;
+}
 
 /* a bin, tracking heap blocks of a certain size */
 struct bin
@@ -1789,12 +1898,18 @@ static inline struct block *group_get_block( struct group *group, SIZE_T block_s
 }
 
 /* lookup a free block using the group free_bits, the current thread must own the group */
-static inline struct block *group_find_free_block( struct group *group, SIZE_T block_size )
+static inline struct block *group_find_free_block( struct group *group, SIZE_T block_size, BOOL *empty )
 {
-    ULONG i, free_bits = ReadNoFence( &group->free_bits );
+    ULONG i, free_bits = (ULONG)ReadNoFence( &group->free_bits );
+    ULONG old_bits, mask;
+
     /* free_bits will never be 0 as the group is unlinked when it's fully used */
     BitScanForward( &i, free_bits );
-    InterlockedAnd( &group->free_bits, ~(1 << i) );
+    mask = ~(1u << i);
+    /* Acquire pairs with release in heap_free_block_lfh so freed block contents
+     * and headers are observed before the block is reallocated. */
+    old_bits = (ULONG)lfh_fetch_and_acquire( &group->free_bits, (LONG)mask );
+    *empty = ((old_bits & mask) == 0);
     return group_get_block( group, block_size, i );
 }
 
@@ -1856,24 +1971,28 @@ static NTSTATUS group_release( struct heap *heap, ULONG flags, struct bin *bin, 
     return status;
 }
 
+static ULONG heap_init_thread_affinity(void)
+{
+    ULONG seq = (ULONG)InterlockedIncrement( &next_thread_affinity );
+    ULONG affinity = affinity_mapping[seq % ARRAY_SIZE(affinity_mapping)];
+    ULONG slot = lfh_bitmap_claim_slot( seq );
+    ULONG raw = (slot << HEAP_CACHE_SLOT_SHIFT) | (affinity + 1);
+
+    NtCurrentTeb()->HeapVirtualAffinity = raw;
+    return raw;
+}
+
 static inline ULONG heap_current_thread_affinity(void)
 {
-    ULONG affinity;
-
-    if (!(affinity = NtCurrentTeb()->HeapVirtualAffinity))
-    {
-        affinity = InterlockedIncrement( &next_thread_affinity );
-        affinity = affinity_mapping[affinity % ARRAY_SIZE(affinity_mapping)];
-        NtCurrentTeb()->HeapVirtualAffinity = affinity;
-    }
-
-    return affinity;
+    ULONG raw = NtCurrentTeb()->HeapVirtualAffinity;
+    return raw ? raw : heap_init_thread_affinity();
 }
 
 /* acquire a group from the bin, thread takes ownership of a shared group or allocates a new one */
-static struct group *heap_acquire_bin_group( struct heap *heap, ULONG flags, SIZE_T block_size, struct bin *bin )
+static struct group *heap_acquire_bin_group( struct heap *heap, ULONG flags, SIZE_T block_size,
+                                             struct bin *bin, ULONG affinity )
 {
-    ULONG affinity = NtCurrentTeb()->HeapVirtualAffinity, count;
+    ULONG count;
     struct group *group;
     SLIST_ENTRY *entry;
 
@@ -1910,22 +2029,47 @@ static NTSTATUS heap_release_bin_group( struct heap *heap, ULONG flags, struct b
     return group_release( heap, flags, bin, group );
 }
 
-static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T block_size, struct bin *bin )
+static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T block_size,
+                                          struct bin *bin, SIZE_T bin_idx )
 {
-    ULONG affinity = heap_current_thread_affinity();
+    ULONG raw = heap_current_thread_affinity();
+    ULONG affinity = heap_affinity_index( raw );
+    ULONG slot = (raw & HEAP_CACHE_SLOT_MASK) >> HEAP_CACHE_SLOT_SHIFT;
     struct block *block;
     struct group *group;
+    BOOL empty;
+
+    /* Fast path for the permanent process heap: keep the active group in a
+     * thread-private slot so steady-state allocations execute a single acquire
+     * fetch-and on group->free_bits instead of two shared InterlockedExchangePointer
+     * roundtrips through bin->affinity_group_base. */
+    if (heap == process_heap && slot)
+    {
+        struct group **cache_slot = &lfh_thread_caches[slot - 1].groups[bin_idx];
+
+        if (!(group = *cache_slot))
+        {
+            if (!(group = heap_acquire_bin_group( heap, flags, block_size, bin, affinity ))) return NULL;
+            group->affinity = affinity;
+            *cache_slot = group;
+        }
+
+        block = group_find_free_block( group, block_size, &empty );
+        if (empty && lfh_cmpxchg_release( &group->free_bits, 0, (LONG)GROUP_FLAG_FREE ))
+            *cache_slot = NULL;
+        return block;
+    }
 
     /* acquire a group, the thread will own it and no other thread can clear free bits.
      * some other thread might still set the free bits if they are freeing blocks.
      */
-    if (!(group = heap_acquire_bin_group( heap, flags, block_size, bin ))) return NULL;
+    if (!(group = heap_acquire_bin_group( heap, flags, block_size, bin, affinity ))) return NULL;
     group->affinity = affinity;
 
-    block = group_find_free_block( group, block_size );
+    block = group_find_free_block( group, block_size, &empty );
 
     /* serialize with heap_free_block_lfh: atomically set GROUP_FLAG_FREE when the free bits are all 0. */
-    if (ReadNoFence( &group->free_bits ) || InterlockedCompareExchange( &group->free_bits, GROUP_FLAG_FREE, 0 ))
+    if (!empty || !lfh_cmpxchg_release( &group->free_bits, 0, (LONG)GROUP_FLAG_FREE ))
     {
         /* if GROUP_FLAG_FREE isn't set, thread is responsible for putting it back into group list. */
         if ((group = InterlockedExchangePointer( (void *)bin_get_affinity_group( bin, affinity ), group )))
@@ -1938,21 +2082,23 @@ static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T
 static NTSTATUS heap_allocate_block_lfh( struct heap *heap, ULONG flags, SIZE_T block_size,
                                          SIZE_T size, void **ret )
 {
-    struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
+    SIZE_T bin_idx = BLOCK_SIZE_BIN( block_size );
+    struct bin *bin;
     struct block *block;
 
-    bin = heap->bins + BLOCK_SIZE_BIN( block_size );
-    if (bin == last) return STATUS_UNSUCCESSFUL;
+    if (bin_idx >= BLOCK_SIZE_BIN_COUNT - 1) return STATUS_UNSUCCESSFUL;
+    bin = heap->bins + bin_idx;
 
     /* paired with WriteRelease in bin_try_enable. */
     if (!ReadAcquire( &bin->enabled )) return STATUS_UNSUCCESSFUL;
 
-    block_size = BLOCK_BIN_SIZE( BLOCK_SIZE_BIN( block_size ) );
+    block_size = BLOCK_BIN_SIZE( bin_idx );
 
-    if ((block = find_free_bin_block( heap, flags, block_size, bin )))
+    if ((block = find_free_bin_block( heap, flags, block_size, bin, bin_idx )))
     {
-        block_set_type( block, BLOCK_TYPE_USED );
-        block_set_flags( block, (BYTE)~BLOCK_FLAG_LFH, BLOCK_USER_FLAGS( flags ) );
+        block->block_type = BLOCK_TYPE_USED;
+        block->block_flags = BLOCK_FLAG_LFH | BLOCK_USER_FLAGS( flags );
+        block->block_size = block_size / BLOCK_ALIGN;
         block->tail_size = block_size - sizeof(*block) - size;
         initialize_block( block, 0, size, flags );
         mark_block_tail( block, flags );
@@ -1964,28 +2110,30 @@ static NTSTATUS heap_allocate_block_lfh( struct heap *heap, ULONG flags, SIZE_T 
 
 static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block )
 {
-    struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
-    SIZE_T i, block_size = block_get_size( block );
+    SIZE_T i, bin_idx, block_size = block_get_size( block );
     struct group *group = block_get_group( block );
     NTSTATUS status = STATUS_SUCCESS;
 
     if (!(block_get_flags( block ) & BLOCK_FLAG_LFH)) return STATUS_UNSUCCESSFUL;
 
-    bin = heap->bins + BLOCK_SIZE_BIN( block_size );
-    if (bin == last) return STATUS_UNSUCCESSFUL;
+    bin_idx = BLOCK_SIZE_BIN( block_size );
+    if (bin_idx >= BLOCK_SIZE_BIN_COUNT - 1) return STATUS_UNSUCCESSFUL;
 
     i = block_get_group_index( block );
     valgrind_make_writable( block, sizeof(*block) );
-    block_set_type( block, BLOCK_TYPE_FREE );
-    block_set_flags( block, (BYTE)~BLOCK_FLAG_LFH, BLOCK_FLAG_FREE );
+    block->block_type = BLOCK_TYPE_FREE;
+    block->block_flags = BLOCK_FLAG_LFH | BLOCK_FLAG_FREE;
+    block->tail_size = 0;
     mark_block_free( block + 1, (char *)block + block_size - (char *)(block + 1), flags );
 
     /* if this was the last used block in a group and GROUP_FLAG_FREE was set */
-    if (InterlockedOr( &group->free_bits, 1 << i ) == ~(1 << i))
+    if ((ULONG)lfh_fetch_or_release( &group->free_bits, (LONG)(1u << i) ) == ~(1u << i))
     {
-        /* thread now owns the group, and can release it to its bin */
-        group->free_bits = ~GROUP_FLAG_FREE;
-        status = heap_release_bin_group( heap, flags, bin, group );
+        /* Acquire load pairs with the release sequence of prior frees and the
+         * allocator's GROUP_FLAG_FREE CAS before reclaiming and resetting the group. */
+        lfh_acquire_group( &group->free_bits );
+        WriteNoFence( &group->free_bits, (LONG)~GROUP_FLAG_FREE );
+        status = heap_release_bin_group( heap, flags, heap->bins + bin_idx, group );
     }
 
     return status;
@@ -2020,9 +2168,9 @@ static void bin_try_enable( struct heap *heap, struct bin *bin )
     WriteRelease( &bin->enabled, TRUE );
 }
 
-static void heap_thread_detach_bin_groups( struct heap *heap )
+static void heap_thread_detach_bin_groups( struct heap *heap, ULONG affinity )
 {
-    ULONG i, affinity = NtCurrentTeb()->HeapVirtualAffinity;
+    ULONG i;
 
     if (!heap->bins) return;
 
@@ -2037,16 +2185,47 @@ static void heap_thread_detach_bin_groups( struct heap *heap )
 
 void heap_thread_detach(void)
 {
+    ULONG raw = NtCurrentTeb()->HeapVirtualAffinity;
+    ULONG slot = (raw & HEAP_CACHE_SLOT_MASK) >> HEAP_CACHE_SLOT_SHIFT;
     struct heap *heap;
 
-    RtlEnterCriticalSection( &process_heap->cs );
+    if (!raw) return;
 
-    LIST_FOR_EACH_ENTRY( heap, &process_heap->entry, struct heap, entry )
-        heap_thread_detach_bin_groups( heap );
+    /* Mark detached before releasing groups so any late allocations during
+     * thread teardown fall back to shared affinity slots without reclaiming a slot. */
+    NtCurrentTeb()->HeapVirtualAffinity = (raw & HEAP_AFFINITY_MASK) | HEAP_AFFINITY_DETACHED;
 
-    heap_thread_detach_bin_groups( process_heap );
+    if (slot)
+    {
+        if (process_heap && process_heap->bins)
+        {
+            struct lfh_thread_cache *cache = &lfh_thread_caches[slot - 1];
+            ULONG i;
 
-    RtlLeaveCriticalSection( &process_heap->cs );
+            for (i = 0; i < BLOCK_SIZE_BIN_COUNT; ++i)
+            {
+                struct group *group = cache->groups[i];
+                if (!group) continue;
+                cache->groups[i] = NULL;
+                RtlInterlockedPushEntrySList( &process_heap->bins[i].groups, &group->entry );
+            }
+        }
+        lfh_bitmap_release_slot( slot );
+    }
+
+    if (raw & HEAP_AFFINITY_MASK)
+    {
+        ULONG affinity = heap_affinity_index( raw );
+
+        RtlEnterCriticalSection( &process_heap->cs );
+
+        LIST_FOR_EACH_ENTRY( heap, &process_heap->entry, struct heap, entry )
+            heap_thread_detach_bin_groups( heap, affinity );
+
+        heap_thread_detach_bin_groups( process_heap, affinity );
+
+        RtlLeaveCriticalSection( &process_heap->cs );
+    }
 }
 
 /***********************************************************************
