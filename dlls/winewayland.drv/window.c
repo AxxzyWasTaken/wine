@@ -96,6 +96,14 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
 {
     TRACE("hwnd=%p\n", data->hwnd);
 
+    if (data->client_surface)
+    {
+        wayland_client_surface_attach(data->client_surface, NULL);
+        data->client_surface = NULL;
+    }
+    if (data->wayland_surface)
+        wayland_surface_detach_client_surfaces(data->wayland_surface);
+
     rb_remove(&win_data_rb, &data->entry);
 
     pthread_mutex_unlock(&win_data_mutex);
@@ -192,9 +200,8 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     struct wayland_client_surface *client = data->client_surface;
     struct wayland_surface *surface;
     enum wayland_surface_role role;
-    BOOL visible;
+    BOOL visible, empty_input_region, input_region_changed;
     DWORD exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
-    struct wl_region *input_region;
 
     TRACE("hwnd=%p\n", data->hwnd);
 
@@ -209,6 +216,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     if ((surface = data->wayland_surface) && role && surface->role && surface->role != role)
     {
         if (client) wayland_client_surface_attach(client, NULL);
+        wayland_surface_detach_client_surfaces(data->wayland_surface);
         wayland_surface_destroy(data->wayland_surface);
         data->wayland_surface = NULL;
     }
@@ -217,11 +225,8 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
 
     /* Pass through mouse events for layered, transparent windows, to match
      * Windows behavior. */
-    input_region = ((exstyle & WS_EX_TRANSPARENT) && (exstyle & WS_EX_LAYERED)) ?
-                   wl_compositor_create_region(process_wayland.wl_compositor) :
-                   NULL;
-    wl_surface_set_input_region(surface->wl_surface, input_region);
-    if (input_region) wl_region_destroy(input_region);
+    empty_input_region = (exstyle & WS_EX_TRANSPARENT) && (exstyle & WS_EX_LAYERED);
+    input_region_changed = wayland_surface_set_input_region(surface, empty_input_region);
 
     /* If the window is a visible toplevel make it a wayland
      * xdg_toplevel. Otherwise keep it role-less to avoid polluting the
@@ -230,14 +235,20 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     {
     case WAYLAND_SURFACE_ROLE_NONE:
         wayland_surface_clear_role(surface);
+        input_region_changed = FALSE;
         break;
     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+        if (!surface->xdg_surface || !surface->xdg_toplevel)
+            input_region_changed = FALSE;
         wayland_surface_make_toplevel(surface);
         break;
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
         wayland_surface_make_subsurface(surface, toplevel_surface);
         break;
     }
+
+    if (input_region_changed)
+        wl_surface_commit(surface->wl_surface);
 
     if (visible && client) wayland_client_surface_attach(client, data->hwnd);
     wayland_win_data_get_config(data, &surface->window);
@@ -462,18 +473,19 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     if (!surface)
     {
+        if (data->wayland_surface)
+        {
+            wayland_surface_detach_client_surfaces(data->wayland_surface);
+            wayland_surface_destroy(data->wayland_surface);
+            data->wayland_surface = NULL;
+        }
+
         if ((client = data->client_surface))
         {
             if (toplevel && NtUserIsWindowVisible(hwnd))
                 wayland_client_surface_attach(client, toplevel);
             else
                 wayland_client_surface_attach(client, NULL);
-        }
-
-        if (data->wayland_surface)
-        {
-            wayland_surface_destroy(data->wayland_surface);
-            data->wayland_surface = NULL;
         }
     }
     else if (wayland_win_data_create_wayland_surface(data, toplevel_surface))
@@ -701,9 +713,23 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     if (hwnd == NtUserGetDesktopWindow()) return;
     if (!(data = wayland_win_data_get(hwnd))) return;
 
-    /* Changing WS_EX_LAYERED resets attributes */
-    if (offset == GWL_EXSTYLE && (changed & WS_EX_LAYERED))
-        data->layered_attribs_set = FALSE;
+    if (offset == GWL_EXSTYLE)
+    {
+        /* Changing WS_EX_LAYERED resets attributes */
+        if (changed & WS_EX_LAYERED)
+            data->layered_attribs_set = FALSE;
+
+        if ((changed & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) && data->wayland_surface)
+        {
+            BOOL empty_input_region = (style->styleNew & WS_EX_TRANSPARENT) &&
+                                      (style->styleNew & WS_EX_LAYERED);
+            if (wayland_surface_set_input_region(data->wayland_surface, empty_input_region))
+            {
+                wl_surface_commit(data->wayland_surface->wl_surface);
+                wl_display_flush(process_wayland.wl_display);
+            }
+        }
+    }
 
     wayland_win_data_release(data);
 }
@@ -803,6 +829,23 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     }
 
     wayland_win_data_release(data);
+}
+
+void detach_client_surface(struct wayland_client_surface *client)
+{
+    struct wayland_win_data *data;
+
+    pthread_mutex_lock(&win_data_mutex);
+
+    if ((data = wayland_win_data_get_nolock(client->client.hwnd)) &&
+        data->client_surface == client)
+    {
+        data->client_surface = NULL;
+    }
+
+    wayland_client_surface_attach(client, NULL);
+
+    pthread_mutex_unlock(&win_data_mutex);
 }
 
 BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region)
