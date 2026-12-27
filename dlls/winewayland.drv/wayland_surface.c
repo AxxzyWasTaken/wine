@@ -157,6 +157,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
     TRACE("surface=%p\n", surface);
 
     surface->hwnd = hwnd;
+    wl_list_init(&surface->client_surfaces);
     surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor);
     if (!surface->wl_surface)
     {
@@ -190,6 +191,8 @@ err:
  */
 void wayland_surface_destroy(struct wayland_surface *surface)
 {
+    assert(wl_list_empty(&surface->client_surfaces));
+
     pthread_mutex_lock(&process_wayland.pointer.mutex);
     if (process_wayland.pointer.focused_hwnd == surface->hwnd)
     {
@@ -581,6 +584,36 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
 }
 
 /**********************************************************************
+ *          wayland_surface_set_input_region
+ *
+ * Updates whether a surface ignores pointer input (empty input region)
+ * or accepts it (NULL/infinite input region).
+ * Returns TRUE if the input region changed and needs a surface commit.
+ */
+BOOL wayland_surface_set_input_region(struct wayland_surface *surface, BOOL empty)
+{
+    struct wl_region *input_region = NULL;
+
+    empty = !!empty;
+    if (surface->empty_input_region == empty) return FALSE;
+
+    if (empty)
+    {
+        input_region = wl_compositor_create_region(process_wayland.wl_compositor);
+        if (!input_region)
+        {
+            ERR("Failed to create input region\n");
+            return FALSE;
+        }
+    }
+
+    wl_surface_set_input_region(surface->wl_surface, input_region);
+    if (input_region) wl_region_destroy(input_region);
+    surface->empty_input_region = empty;
+    return TRUE;
+}
+
+/**********************************************************************
  *          wayland_surface_reconfigure_client
  *
  * Reconfigures the subsurface covering the client area.
@@ -632,6 +665,11 @@ static BOOL wayland_surface_reconfigure_client(struct wayland_surface *surface,
     {
         wl_subsurface_set_position(client->wl_subsurface, x, y);
         wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
+        if (!wl_list_empty(&client->link) && surface->client_surfaces.next != &client->link)
+        {
+            wl_list_remove(&client->link);
+            wl_list_insert(&surface->client_surfaces, &client->link);
+        }
     }
 
     if (size_changed)
@@ -732,6 +770,8 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
         (toplevel_data = wayland_win_data_get_nolock(surface->toplevel_hwnd)) &&
         (toplevel_surface = toplevel_data->wayland_surface))
     {
+        struct wl_surface *above_surface = toplevel_surface->wl_surface;
+
         local_x = surface->window.rect.left - toplevel_surface->window.rect.left;
         local_y = surface->window.rect.top - toplevel_surface->window.rect.top;
 
@@ -740,10 +780,13 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
         TRACE("hwnd=%p pos=%d,%d\n", surface->hwnd, x, y);
 
         wl_subsurface_set_position(surface->wl_subsurface, x, y);
-        if (toplevel_data->client_surface)
-            wl_subsurface_place_above(surface->wl_subsurface, toplevel_data->client_surface->wl_surface);
-        else
-            wl_subsurface_place_above(surface->wl_subsurface, toplevel_surface->wl_surface);
+        if (!wl_list_empty(&toplevel_surface->client_surfaces))
+        {
+            struct wayland_client_surface *top_client =
+                wl_container_of(toplevel_surface->client_surfaces.prev, top_client, link);
+            above_surface = top_client->wl_surface;
+        }
+        wl_subsurface_place_above(surface->wl_subsurface, above_surface);
         wl_surface_commit(toplevel_surface->wl_surface);
 
         memset(&surface->processing, 0, sizeof(surface->processing));
@@ -1055,6 +1098,8 @@ static void wayland_client_surface_destroy(struct client_surface *client)
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    assert(wl_list_empty(&surface->link));
+
     if (surface->wp_viewport)
         wp_viewport_destroy(surface->wp_viewport);
     if (surface->wl_subsurface)
@@ -1066,14 +1111,8 @@ static void wayland_client_surface_destroy(struct client_surface *client)
 static void wayland_client_surface_detach(struct client_surface *client)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
-    struct wayland_win_data *data;
 
-    if ((data = wayland_win_data_get(client->hwnd)))
-    {
-        if (data->client_surface == surface) data->client_surface = NULL;
-        wayland_client_surface_attach(surface, NULL);
-        wayland_win_data_release(data);
-    }
+    detach_client_surface(surface);
 }
 
 static void wayland_client_surface_update(struct client_surface *client)
@@ -1114,6 +1153,7 @@ struct wayland_client_surface *wayland_client_surface_create(HWND hwnd)
     struct wl_region *empty_region;
 
     if (!(client = client_surface_create(sizeof(*client), &wayland_client_surface_funcs, hwnd))) return NULL;
+    wl_list_init(&client->link);
 
     client->wl_surface =
         wl_compositor_create_surface(process_wayland.wl_compositor);
@@ -1150,6 +1190,23 @@ err:
     return NULL;
 }
 
+static void wayland_client_surface_unlink(struct wayland_client_surface *client)
+{
+    if (!wl_list_empty(&client->link))
+    {
+        wl_list_remove(&client->link);
+        wl_list_init(&client->link);
+    }
+}
+
+void wayland_surface_detach_client_surfaces(struct wayland_surface *surface)
+{
+    struct wayland_client_surface *client, *next;
+
+    wl_list_for_each_safe(client, next, &surface->client_surfaces, link)
+        wayland_client_surface_attach(client, NULL);
+}
+
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel)
 {
     struct wayland_win_data *toplevel_data;
@@ -1160,6 +1217,8 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
 
     if (!toplevel)
     {
+        wayland_client_surface_unlink(client);
+
         if (client->wl_subsurface)
         {
             wl_subsurface_destroy(client->wl_subsurface);
@@ -1194,6 +1253,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         /* Present contents independently of the parent surface. */
         wl_subsurface_set_desync(client->wl_subsurface);
 
+        wl_list_insert(&surface->client_surfaces, &client->link);
         client->toplevel = toplevel;
         client->parent_wl_surface = surface->wl_surface;
         reattached = TRUE;

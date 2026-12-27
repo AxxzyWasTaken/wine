@@ -240,6 +240,7 @@ struct wayland_window_config
 struct wayland_client_surface
 {
     struct client_surface client;
+    struct wl_list link;
     HWND toplevel;
     struct wl_surface *parent_wl_surface;
     struct wl_surface *wl_surface;
@@ -290,7 +291,9 @@ struct wayland_surface
 
     struct wayland_surface_config pending, requested, processing, current;
     BOOL resizing;
+    BOOL empty_input_region;
     struct wayland_window_config window;
+    struct wl_list client_surfaces;
     int content_width, content_height;
     HCURSOR hcursor;
 };
@@ -334,6 +337,8 @@ void wayland_surface_coords_to_window(struct wayland_surface *surface,
                                       int *window_x, int *window_y);
 struct wayland_client_surface *wayland_client_surface_create(HWND hwnd);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel);
+void wayland_surface_detach_client_surfaces(struct wayland_surface *surface);
+BOOL wayland_surface_set_input_region(struct wayland_surface *surface, BOOL empty);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
 void wayland_surface_assign_icon(struct wayland_surface *surface);
@@ -384,6 +389,7 @@ void wayland_win_data_release(struct wayland_win_data *data);
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);
 void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
+void detach_client_surface(struct wayland_client_surface *client);
 BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region);
 struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
 void ensure_window_surface_contents(HWND hwnd);
