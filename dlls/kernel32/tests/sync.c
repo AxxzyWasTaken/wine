@@ -1944,6 +1944,13 @@ static struct
 } unaligned_cv;
 #pragma pack(pop)
 
+#ifdef _WIN64
+static struct
+{
+    ULONG words[8];
+} DECLSPEC_ALIGN(16) pack4_cv;
+#endif
+
 /* Sequence of wake/sleep to check boundary conditions:
  * 0: init
  * 1: producer emits a WakeConditionVariable without consumer waiting.
@@ -1983,6 +1990,8 @@ static DWORD WINAPI condvar_base_producer(void *arg)
     while (condvar_seq < 6) Sleep(1);
     EnterCriticalSection (&condvar_crit);
     pWakeAllConditionVariable(cv);
+    /* Reuse the storage before the notified thread can reacquire the lock. */
+    if (cv == &aligned_cv) cv->Ptr = &condvar_crit;
     LeaveCriticalSection (&condvar_crit);
 
     while (condvar_seq < 8) Sleep(1);
@@ -1998,6 +2007,7 @@ static DWORD WINAPI condvar_base_producer(void *arg)
     while (condvar_seq < 9) Sleep(1);
     pAcquireSRWLockExclusive(&condvar_srwlock);
     pWakeConditionVariable(cv);
+    if (cv == &aligned_cv) cv->Ptr = &condvar_srwlock;
     pReleaseSRWLockExclusive(&condvar_srwlock);
 
     while (condvar_seq < 10) Sleep(1);
@@ -2052,6 +2062,11 @@ static DWORD WINAPI condvar_base_consumer(void *arg)
     EnterCriticalSection (&condvar_crit);
     condvar_seq = 6;
     ret = pSleepConditionVariableCS(cv, &condvar_crit, 200);
+    if (cv == &aligned_cv)
+    {
+        ok(cv->Ptr == &condvar_crit, "Waiter changed reused storage to %p.\n", cv->Ptr);
+        pInitializeConditionVariable(cv);
+    }
     LeaveCriticalSection (&condvar_crit);
     ok (ret, "SleepConditionVariableCS should return TRUE on good wakeall\n");
     condvar_seq = 7;
@@ -2079,6 +2094,11 @@ static DWORD WINAPI condvar_base_consumer(void *arg)
     pAcquireSRWLockExclusive(&condvar_srwlock);
     condvar_seq = 9;
     ret = pSleepConditionVariableSRW(cv, &condvar_srwlock, 200, 0);
+    if (cv == &aligned_cv)
+    {
+        ok(cv->Ptr == &condvar_srwlock, "Waiter changed reused storage to %p.\n", cv->Ptr);
+        pInitializeConditionVariable(cv);
+    }
     pReleaseSRWLockExclusive(&condvar_srwlock);
     ok (ret, "pSleepConditionVariableSRW should return TRUE on good wake\n");
 
@@ -2179,6 +2199,14 @@ struct
     SRWLOCK lock;
 } unaligned_srwlock;
 #pragma pack(pop)
+#endif
+
+#ifdef __x86_64__
+static struct
+{
+    ULONGLONG align[2];
+    DWORD words[6]; /* words[1] is at offset 4 mod 16; words[3] is at offset 12 mod 16 */
+} DECLSPEC_ALIGN(16) pack4_srwlock;
 #endif
 
 /* Sequence of acquire/release to check boundary conditions:
@@ -2698,6 +2726,58 @@ static void test_srwlock_example(void)
 
     trace("number of shared accesses per thread are c1 %ld, c2 %ld, c3 %ld\n", cnt1, cnt2, cnt3);
     trace("number of total exclusive accesses is %ld\n", srwlock_protected_value);
+}
+
+static SRWLOCK *shared_waiters_lock;
+static LONG shared_waiters_started;
+static LONG shared_waiters_acquired;
+
+static DWORD WINAPI srwlock_shared_waiter_thread(void *arg)
+{
+    InterlockedIncrement(&shared_waiters_started);
+    pAcquireSRWLockShared(shared_waiters_lock);
+    InterlockedIncrement(&shared_waiters_acquired);
+    pReleaseSRWLockShared(shared_waiters_lock);
+    return 0;
+}
+
+static void test_srwlock_shared_waiters(SRWLOCK *lock)
+{
+    HANDLE threads[4];
+    DWORD i, ret;
+
+    if (!pInitializeSRWLock)
+        return;
+
+    pInitializeSRWLock(lock);
+    shared_waiters_lock = lock;
+    shared_waiters_started = 0;
+    shared_waiters_acquired = 0;
+
+    pAcquireSRWLockExclusive(lock);
+
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+        threads[i] = CreateThread(NULL, 0, srwlock_shared_waiter_thread, NULL, 0, NULL);
+        ok(threads[i] != NULL, "CreateThread failed: %lu\n", GetLastError());
+    }
+
+    while (InterlockedCompareExchange(&shared_waiters_started, 0, 0) < (LONG)ARRAY_SIZE(threads))
+        Sleep(1);
+    Sleep(20);
+    ok(InterlockedCompareExchange(&shared_waiters_acquired, 0, 0) == 0,
+       "shared waiter acquired lock while held exclusive\n");
+
+    pReleaseSRWLockExclusive(lock);
+
+    ret = WaitForMultipleObjects(ARRAY_SIZE(threads), threads, TRUE, 5000);
+    ok(ret == WAIT_OBJECT_0, "WaitForMultipleObjects returned %lu\n", ret);
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+        CloseHandle(threads[i]);
+
+    ok(shared_waiters_acquired == (LONG)ARRAY_SIZE(threads),
+       "expected %u shared acquires, got %ld\n", (unsigned)ARRAY_SIZE(threads), shared_waiters_acquired);
+    ok(lock->Ptr == NULL, "expected lock to return to 0, got %p\n", lock->Ptr);
 }
 
 static void test_srwlock_quirk(void)
@@ -3425,9 +3505,40 @@ START_TEST(sync)
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);
+#ifdef _WIN64
+    if (pInitializeConditionVariable)
+    {
+        /* Exercise 4-byte-aligned (mod 16 == 4 and 12) condition variables so
+         * 64-bit waiter tracking safely falls back without faulting or
+         * clobbering adjacent fields. */
+        ok(((ULONG_PTR)&pack4_cv.words[1] & 15) == 4, "unexpected alignment %p\n", &pack4_cv.words[1]);
+        ok(((ULONG_PTR)&pack4_cv.words[3] & 15) == 12, "unexpected alignment %p\n", &pack4_cv.words[3]);
+        pack4_cv.words[0] = 0x11223344;
+        pack4_cv.words[3] = 0x55667788;
+        pInitializeConditionVariable((CONDITION_VARIABLE *)(void *)&pack4_cv.words[1]);
+        test_condvars_base((CONDITION_VARIABLE *)(void *)&pack4_cv.words[1]);
+        ok(pack4_cv.words[0] == 0x11223344, "pack4_cv.words[0] clobbered: %#lx\n", pack4_cv.words[0]);
+        ok(pack4_cv.words[3] == 0x55667788, "pack4_cv.words[3] clobbered: %#lx\n", pack4_cv.words[3]);
+
+        pack4_cv.words[2] = 0xdeadbeef;
+        pack4_cv.words[5] = 0x99aabbcc;
+        pInitializeConditionVariable((CONDITION_VARIABLE *)(void *)&pack4_cv.words[3]);
+        test_condvars_base((CONDITION_VARIABLE *)(void *)&pack4_cv.words[3]);
+        ok(pack4_cv.words[2] == 0xdeadbeef, "pack4_cv.words[2] clobbered: %#lx\n", pack4_cv.words[2]);
+        ok(pack4_cv.words[5] == 0x99aabbcc, "pack4_cv.words[5] clobbered: %#lx\n", pack4_cv.words[5]);
+    }
+#endif
     test_condvars_consumer_producer();
     test_srwlock_base(&aligned_srwlock);
+    test_srwlock_shared_waiters(&aligned_srwlock);
     test_srwlock_quirk();
+#ifdef __x86_64__
+    ok(((ULONG_PTR)&pack4_srwlock.words[1] & 15) == 4, "unexpected alignment %p\n", &pack4_srwlock.words[1]);
+    ok(((ULONG_PTR)&pack4_srwlock.words[3] & 15) == 12, "unexpected alignment %p\n", &pack4_srwlock.words[3]);
+    test_srwlock_shared_waiters((SRWLOCK *)(void *)&pack4_srwlock.words[1]);
+    test_srwlock_shared_waiters((SRWLOCK *)(void *)&pack4_srwlock.words[3]);
+    test_srwlock_base((SRWLOCK *)(void *)&pack4_srwlock.words[3]);
+#endif
 #if defined(__i386__) || defined(__x86_64__)
     /* unaligned locks only work on x86 platforms */
     test_srwlock_base(&unaligned_srwlock.lock);

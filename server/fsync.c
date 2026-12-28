@@ -249,22 +249,26 @@ void fsync_free_shm_idx( int shm_idx )
     unsigned int idx;
     uint64_t mask;
     int *shm;
+    uint32_t ref;
 
     if (!shm_idx) return;
     assert( shm_idx > 0 && shm_idx < shm_idx_free_map_size * BITS_IN_FREE_MAP_WORD );
 
     shm = get_shm( shm_idx );
-    if (shm[2] <= 0)
+    ref = __atomic_load_n( (uint32_t *)&shm[2], __ATOMIC_RELAXED ) & FSYNC_REF_MASK;
+    if (!ref)
     {
-        fprintf( stderr, "wineserver: fsync err: shm refcount is %d.\n", shm[2] );
+        fprintf( stderr, "wineserver: fsync err: shm refcount is 0.\n" );
         return;
     }
 
-    if (__atomic_sub_fetch( &shm[2], 1, __ATOMIC_SEQ_CST ))
+    if (__atomic_sub_fetch( (uint32_t *)&shm[2], 1, __ATOMIC_SEQ_CST ) & FSYNC_REF_MASK)
     {
         /* Sync object is still referenced in a process. */
         return;
     }
+
+    __atomic_store_n( (uint32_t *)&shm[2], 0, __ATOMIC_RELAXED );
 
     idx = shm_idx / BITS_IN_FREE_MAP_WORD;
     mask = (uint64_t)1 << (shm_idx % BITS_IN_FREE_MAP_WORD);
@@ -293,7 +297,7 @@ void fsync_cleanup_process_shm_indices( process_id_t id )
         {
             shm = (int *)((char *)shmbase + j * 16);
             if (!(free_word & ((uint64_t)1 << j)) && shm[3] == id
-                  && __atomic_load_n( &shm[2], __ATOMIC_SEQ_CST ) == 1)
+                  && (__atomic_load_n( (uint32_t *)&shm[2], __ATOMIC_SEQ_CST ) & FSYNC_REF_MASK) == 1)
                 fsync_free_shm_idx( i * BITS_IN_FREE_MAP_WORD + j );
         }
     }

@@ -558,8 +558,8 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     {
         put_addr( addr32, addr );
         put_size( size32, size );
-        *old_prot_ptr = old_prot;
     }
+    *old_prot_ptr = old_prot;  /* set on failure too */
     return status;
 }
 
@@ -626,6 +626,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     }
 
     case MemoryRegionInformation: /* MEMORY_REGION_INFORMATION */
+    case MemoryRegionInformationEx:
     {
         if (len < sizeof(MEMORY_REGION_INFORMATION32))
             status = STATUS_INFO_LENGTH_MISMATCH;

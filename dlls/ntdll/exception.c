@@ -46,6 +46,16 @@ typedef struct
     PVECTORED_EXCEPTION_HANDLER *func;
 } VECTORED_HANDLER;
 
+typedef struct
+{
+    VECTORED_HANDLER             handler;
+    ULONG_PTR                    count_storage;
+    ULONG                        removed;
+} VECTORED_HANDLER_ENTRY;
+
+C_ASSERT( offsetof(VECTORED_HANDLER_ENTRY, handler) == 0 );
+C_ASSERT( offsetof(VECTORED_HANDLER_ENTRY, count_storage) == sizeof(VECTORED_HANDLER) );
+
 static LIST_ENTRY vectored_exception_handlers = { &vectored_exception_handlers, &vectored_exception_handlers };
 static LIST_ENTRY vectored_continue_handlers  = { &vectored_continue_handlers, &vectored_continue_handlers };
 
@@ -57,6 +67,79 @@ static RTL_CRITICAL_SECTION_DEBUG critsect_debug =
       0, 0, { (DWORD_PTR)(__FILE__ ": vectored_handlers_section") }
 };
 static RTL_CRITICAL_SECTION vectored_handlers_section = { &critsect_debug, -1, 0, 0, 0, 0 };
+
+#define VEH_WRITER_BIT   0x80000000u
+#define VEH_RW_SHARDS    16
+#define VEH_RW_SHARD_MASK (VEH_RW_SHARDS - 1)
+
+struct veh_rw_shard
+{
+    ULONG state;
+    char  pad[60];
+};
+C_ASSERT( sizeof(struct veh_rw_shard) == 64 );
+
+static struct veh_rw_shard DECLSPEC_ALIGN(64) veh_rw_shards[VEH_RW_SHARDS];
+static LONG  vectored_exception_count;
+static ULONG vectored_exception_seq;
+
+static inline ULONG veh_shard_index(void)
+{
+    ULONG tid = GetCurrentThreadId();
+    return ((tid >> 2) ^ (tid >> 6)) & VEH_RW_SHARD_MASK;
+}
+
+static inline void veh_writer_lock(void)
+{
+    ULONG i, spins = 0;
+
+    RtlEnterCriticalSection( &vectored_handlers_section );
+    for (i = 0; i < VEH_RW_SHARDS; i++)
+        __atomic_fetch_or( &veh_rw_shards[i].state, VEH_WRITER_BIT, __ATOMIC_ACQ_REL );
+    for (i = 0; i < VEH_RW_SHARDS; i++)
+    {
+        while (__atomic_load_n( &veh_rw_shards[i].state, __ATOMIC_ACQUIRE ) & ~VEH_WRITER_BIT)
+        {
+            if (++spins < 256) YieldProcessor();
+            else NtYieldExecution();
+        }
+    }
+}
+
+static inline void veh_writer_unlock(void)
+{
+    ULONG i;
+
+    for (i = 0; i < VEH_RW_SHARDS; i++)
+        __atomic_fetch_and( &veh_rw_shards[i].state, ~VEH_WRITER_BIT, __ATOMIC_RELEASE );
+    RtlLeaveCriticalSection( &vectored_handlers_section );
+}
+
+static inline BOOL veh_reader_try_lock( ULONG shard )
+{
+    if (__builtin_expect( !(__atomic_add_fetch( &veh_rw_shards[shard].state, 1, __ATOMIC_ACQUIRE ) & VEH_WRITER_BIT), 1 ))
+        return TRUE;
+    __atomic_sub_fetch( &veh_rw_shards[shard].state, 1, __ATOMIC_RELEASE );
+    return FALSE;
+}
+
+static inline void veh_reader_unlock( ULONG shard )
+{
+    __atomic_sub_fetch( &veh_rw_shards[shard].state, 1, __ATOMIC_RELEASE );
+}
+
+static inline BOOL veh_try_release_ref( VECTORED_HANDLER *handler )
+{
+    ULONG_PTR cur = __atomic_load_n( handler->count, __ATOMIC_RELAXED );
+
+    while (cur > 1)
+    {
+        if (__atomic_compare_exchange_n( handler->count, &cur, cur - 1, TRUE,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+            return TRUE;
+    }
+    return FALSE;
+}
 
 static PRTL_EXCEPTION_FILTER unhandled_exception_filter;
 
@@ -103,18 +186,26 @@ static const char *debugstr_exception_code( DWORD code )
 static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG first,
                                                PVECTORED_EXCEPTION_HANDLER func )
 {
-    VECTORED_HANDLER *handler = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*handler) + sizeof(*handler->count) );
-    if (handler)
+    VECTORED_HANDLER_ENTRY *vh = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*vh) );
+    if (vh)
     {
-        handler->func = RtlEncodePointer( func );
-        handler->count = (ULONG_PTR *)(handler + 1);
-        *handler->count = 1;
-        RtlEnterCriticalSection( &vectored_handlers_section );
-        if (first) InsertHeadList( handler_list, &handler->entry );
-        else InsertTailList( handler_list, &handler->entry );
-        RtlLeaveCriticalSection( &vectored_handlers_section );
+        vh->handler.func = RtlEncodePointer( func );
+        vh->handler.count = &vh->count_storage;
+        vh->handler.unknown = NULL;
+        vh->count_storage = 1;
+        vh->removed = 0;
+        veh_writer_lock();
+        if (first) InsertHeadList( handler_list, &vh->handler.entry );
+        else InsertTailList( handler_list, &vh->handler.entry );
+        if (handler_list == &vectored_exception_handlers)
+        {
+            __atomic_add_fetch( &vectored_exception_count, 1, __ATOMIC_RELEASE );
+            __atomic_add_fetch( &vectored_exception_seq, 1, __ATOMIC_RELEASE );
+        }
+        veh_writer_unlock();
+        return &vh->handler;
     }
-    return handler;
+    return NULL;
 }
 
 
@@ -123,21 +214,29 @@ static ULONG remove_vectored_handler( LIST_ENTRY *handler_list, VECTORED_HANDLER
     PLIST_ENTRY mark, entry;
     ULONG ret = FALSE;
 
-    RtlEnterCriticalSection( &vectored_handlers_section );
+    veh_writer_lock();
     mark = handler_list;
     for (entry = mark->Flink; entry != mark; entry = entry->Flink)
     {
         VECTORED_HANDLER *curr_handler = CONTAINING_RECORD( entry, VECTORED_HANDLER, entry );
         if (curr_handler == handler)
         {
-            if (!--*curr_handler->count) RemoveEntryList( entry );
+            VECTORED_HANDLER_ENTRY *vh = CONTAINING_RECORD( curr_handler, VECTORED_HANDLER_ENTRY, handler );
+            if (vh->removed) break;
+            vh->removed = 1;
+            if (handler_list == &vectored_exception_handlers)
+            {
+                __atomic_sub_fetch( &vectored_exception_count, 1, __ATOMIC_RELEASE );
+                __atomic_add_fetch( &vectored_exception_seq, 1, __ATOMIC_RELEASE );
+            }
+            if (!__atomic_sub_fetch( curr_handler->count, 1, __ATOMIC_ACQ_REL )) RemoveEntryList( entry );
             else handler = NULL;  /* don't free it yet */
             ret = TRUE;
             break;
         }
     }
-    RtlLeaveCriticalSection( &vectored_handlers_section );
-    if (ret) RtlFreeHeap( GetProcessHeap(), 0, handler );
+    veh_writer_unlock();
+    if (ret && handler) RtlFreeHeap( GetProcessHeap(), 0, handler );
     return ret;
 }
 
@@ -155,38 +254,134 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
     VECTORED_HANDLER *handler, *to_free = NULL;
     PLIST_ENTRY mark, entry;
 
+    if (!__atomic_load_n( &vectored_exception_count, __ATOMIC_ACQUIRE ))
+        return EXCEPTION_CONTINUE_SEARCH;
+
     except_ptrs.ExceptionRecord = rec;
     except_ptrs.ContextRecord = context;
 
-    RtlEnterCriticalSection( &vectored_handlers_section );
+    {
+        ULONG shard = veh_shard_index();
+        if (veh_reader_try_lock( shard ))
+        {
+            mark = &vectored_exception_handlers;
+            entry = mark->Flink;
 
+            for (;;)
+            {
+                PVECTORED_EXCEPTION_HANDLER *encoded_func;
+                BOOL is_last;
+                ULONG seq;
+
+                while (entry != mark)
+                {
+                    VECTORED_HANDLER_ENTRY *vh = CONTAINING_RECORD( entry, VECTORED_HANDLER_ENTRY, handler.entry );
+                    if (!vh->removed) break;
+                    entry = entry->Flink;
+                }
+                if (entry == mark)
+                {
+                    veh_reader_unlock( shard );
+                    return ret;
+                }
+
+                handler = CONTAINING_RECORD( entry, VECTORED_HANDLER, entry );
+                __atomic_add_fetch( handler->count, 1, __ATOMIC_RELAXED );
+                encoded_func = handler->func;
+                is_last = (entry->Flink == mark);
+                seq = __atomic_load_n( &vectored_exception_seq, __ATOMIC_RELAXED );
+                veh_reader_unlock( shard );
+
+                func = RtlDecodePointer( encoded_func );
+                TRACE( "calling handler at %p code=%lx flags=%lx\n",
+                       func, rec->ExceptionCode, rec->ExceptionFlags );
+                ret = func( &except_ptrs );
+                TRACE( "handler at %p returned %lx\n", func, ret );
+
+                if (ret == EXCEPTION_CONTINUE_EXECUTION ||
+                    (is_last && __atomic_load_n( &vectored_exception_seq, __ATOMIC_ACQUIRE ) == seq))
+                {
+                    if (veh_try_release_ref( handler ))
+                        return ret;
+
+                    veh_writer_lock();
+                    if (!__atomic_sub_fetch( handler->count, 1, __ATOMIC_ACQ_REL ))
+                    {
+                        RemoveEntryList( &handler->entry );
+                        to_free = handler;
+                    }
+                    veh_writer_unlock();
+                    if (to_free) RtlFreeHeap( GetProcessHeap(), 0, to_free );
+                    return ret;
+                }
+
+                if (!veh_reader_try_lock( shard ))
+                {
+                    veh_writer_lock();
+                    entry = handler->entry.Flink;
+                    if (!__atomic_sub_fetch( handler->count, 1, __ATOMIC_ACQ_REL ))
+                    {
+                        RemoveEntryList( &handler->entry );
+                        to_free = handler;
+                    }
+                    goto locked_loop;
+                }
+
+                entry = handler->entry.Flink;
+                if (!veh_try_release_ref( handler ))
+                {
+                    veh_reader_unlock( shard );
+                    veh_writer_lock();
+                    entry = handler->entry.Flink;
+                    if (!__atomic_sub_fetch( handler->count, 1, __ATOMIC_ACQ_REL ))
+                    {
+                        RemoveEntryList( &handler->entry );
+                        to_free = handler;
+                    }
+                    goto locked_loop;
+                }
+            }
+        }
+    }
+
+    veh_writer_lock();
     mark = &vectored_exception_handlers;
     entry = mark->Flink;
+locked_loop:
     while (entry != mark)
     {
-        handler = CONTAINING_RECORD( entry, VECTORED_HANDLER, entry );
-        ++*handler->count;
+        VECTORED_HANDLER_ENTRY *vh = CONTAINING_RECORD( entry, VECTORED_HANDLER_ENTRY, handler.entry );
+        if (vh->removed)
+        {
+            entry = entry->Flink;
+            continue;
+        }
+        handler = &vh->handler;
+        __atomic_add_fetch( handler->count, 1, __ATOMIC_RELAXED );
         func = RtlDecodePointer( handler->func );
-        RtlLeaveCriticalSection( &vectored_handlers_section );
-        RtlFreeHeap( GetProcessHeap(), 0, to_free );
-        to_free = NULL;
+        veh_writer_unlock();
+        if (to_free)
+        {
+            RtlFreeHeap( GetProcessHeap(), 0, to_free );
+            to_free = NULL;
+        }
 
         TRACE( "calling handler at %p code=%lx flags=%lx\n",
                func, rec->ExceptionCode, rec->ExceptionFlags );
         ret = func( &except_ptrs );
         TRACE( "handler at %p returned %lx\n", func, ret );
 
-        RtlEnterCriticalSection( &vectored_handlers_section );
+        veh_writer_lock();
         entry = entry->Flink;
-        if (!--*handler->count)  /* removed during execution */
+        if (!__atomic_sub_fetch( handler->count, 1, __ATOMIC_ACQ_REL ))  /* removed during execution */
         {
             RemoveEntryList( &handler->entry );
             to_free = handler;
         }
         if (ret == EXCEPTION_CONTINUE_EXECUTION) break;
     }
-    RtlLeaveCriticalSection( &vectored_handlers_section );
-    RtlFreeHeap( GetProcessHeap(), 0, to_free );
+    veh_writer_unlock();
+    if (to_free) RtlFreeHeap( GetProcessHeap(), 0, to_free );
     return ret;
 }
 
