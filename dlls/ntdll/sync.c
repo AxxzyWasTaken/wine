@@ -1087,7 +1087,16 @@ struct futex_queue
 {
     struct list queue;
     LONG lock;
-};
+    LONG waiters;
+}
+#if defined(__aarch64__) || defined(__arm64ec__)
+__attribute__((aligned(128)))
+#endif
+;
+
+#if defined(__aarch64__) || defined(__arm64ec__)
+C_ASSERT( sizeof(struct futex_queue) == 128 );
+#endif
 
 static struct futex_queue futex_queues[256];
 
@@ -1169,10 +1178,16 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
 
     spin_lock( &queue->lock );
 
+    /* Publish waiters before reading *addr so lock-free empty checks in
+     * RtlWakeAddressSingle/All cannot miss a waiter that observes the old value. */
+    __atomic_store_n( &queue->waiters, queue->waiters + 1, __ATOMIC_RELAXED );
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
     /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
 
     if (!compare_addr( addr, cmp, size ))
     {
+        __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
         spin_unlock( &queue->lock );
         __atomic_thread_fence( __ATOMIC_ACQUIRE );
         return STATUS_SUCCESS;
@@ -1191,7 +1206,10 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     {
         spin_lock( &queue->lock );
         if (entry.addr)
+        {
             list_remove( &entry.entry );
+            __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
+        }
         spin_unlock( &queue->lock );
     }
 
@@ -1216,6 +1234,9 @@ void WINAPI RtlWakeAddressAll( const void *addr )
 
     if (!addr) return;
 
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    if (!__atomic_load_n( &queue->waiters, __ATOMIC_RELAXED )) return;
+
     spin_lock( &queue->lock );
 
     if (!queue->queue.next)
@@ -1227,6 +1248,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
         {
             tid = entry->tid;
             list_remove( &entry->entry );
+            __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
             if (count == ARRAY_SIZE(tids))
             {
@@ -1257,6 +1279,9 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
 
     if (!addr) return;
 
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    if (!__atomic_load_n( &queue->waiters, __ATOMIC_RELAXED )) return;
+
     spin_lock( &queue->lock );
 
     if (!queue->queue.next)
@@ -1274,6 +1299,7 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
              * RtlWakeAddressSingle() will not also wake it—two simultaneous
              * calls must wake at least two waiters if they exist. */
             list_remove( &entry->entry );
+            __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
             break;
         }
