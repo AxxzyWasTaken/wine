@@ -2557,13 +2557,12 @@ NTSTATUS WINAPI NtYieldExecution(void)
         ++streak;
     else
     {
-        struct timespec delay = { 0, 0 };
+        /* The caller may be waiting for a lock or for work within a frame and
+         * only notices the end when the sleep is over, so keep it short. Sleep
+         * longer after 1000 short sleeps (0.1 s) without any other work. */
+        struct timespec delay = { 0, streak < 1032 ? 50000 : 1000000 };
 
-        if (streak < 36) delay.tv_nsec = 50000;
-        else if (streak < 40) delay.tv_nsec = 200000;
-        else if (streak < 48) delay.tv_nsec = 500000;
-        else delay.tv_nsec = 1000000;
-        if (streak < 48) ++streak;
+        if (streak < 1032) ++streak;
 
         /* A completed sleep already yielded. Exclude our delay from the
          * next gap and let an interrupted sleep fall through without retry. */
