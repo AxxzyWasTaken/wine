@@ -24,7 +24,12 @@
 #pragma makedep unix
 #endif
 
+#include "config.h"
+
 #include <assert.h>
+#ifdef HAVE_SCHED_H
+# include <sched.h>
+#endif
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "winternl.h"
@@ -3436,6 +3441,21 @@ static inline LARGE_INTEGER *get_nt_timeout( LARGE_INTEGER *time, DWORD timeout 
     return time;
 }
 
+/***********************************************************************
+ *           yield_message_poll
+ *
+ * NtYieldExecution() sleeps when it is called in a tight loop. A thread that
+ * checks its queue between small pieces of work would sleep after each of them.
+ */
+static void yield_message_poll(void)
+{
+#ifdef HAVE_SCHED_YIELD
+    sched_yield();
+#else
+    NtYieldExecution();
+#endif
+}
+
 /* wait for message or signaled handle */
 static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DWORD wake_mask, DWORD changed_mask, DWORD flags )
 {
@@ -3618,7 +3638,7 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
                 params.locks = *(DWORD *)ret_ptr;
                 params.restore = TRUE;
             }
-            NtYieldExecution();
+            yield_message_poll();
             KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
         }
         return FALSE;
