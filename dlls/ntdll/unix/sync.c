@@ -2519,7 +2519,7 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 }
 
 
-NTSTATUS yield_once(void)
+static NTSTATUS yield_once(void)
 {
 #ifdef HAVE_SCHED_YIELD
 #ifdef RUSAGE_THREAD
@@ -2617,7 +2617,9 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         }
 
         if (!when) return NtYieldExecution();
-        yield_once();
+#ifdef HAVE_SCHED_YIELD
+        sched_yield();
+#endif
 
         for (;;)
         {
