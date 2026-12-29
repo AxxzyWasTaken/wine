@@ -3639,15 +3639,11 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
 
     if (!__atomic_compare_exchange_n( &alert_spin_init_state, &expected, 1, FALSE,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
-    {
-        while (__atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) == 1)
-            __asm__ volatile( "isb" );
         return;
-    }
 
     {
         const char *env = getenv( "WINE_ALERT_SPIN_US" );
-        unsigned long spin_us = 50;
+        unsigned long spin_us = 10;
         long ncpus = sysconf( _SC_NPROCESSORS_ONLN );
         ULONGLONG freq = alert_spin_read_cntfrq();
 
@@ -3671,13 +3667,15 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
         if (spin_us > 0 && freq > 0 && ncpus > 2 && !alert_simulate_sched_quantum)
         {
             ULONGLONG max_t = (freq * spin_us) / 1000000ULL;
-            ULONGLONG min_t = (freq * 15ULL) / 1000000ULL;
-            ULONGLONG short_t = (freq * 500ULL) / 1000000ULL;
+            ULONGLONG min_t = (freq * 10ULL) / 1000000ULL;
+            ULONGLONG short_t;
 
             if (!max_t) max_t = 1;
+            if (max_t > 0xffffffffULL) max_t = 0xffffffffULL;
             if (!min_t) min_t = 1;
             if (min_t > max_t) min_t = max_t;
-            if (!short_t) short_t = max_t;
+            short_t = max_t * 4;
+            if (short_t < max_t || short_t > 0xffffffffULL) short_t = 0xffffffffULL;
 
             alert_spin_min_ticks = (ULONG)min_t;
             alert_spin_max_ticks = (ULONG)max_t;
@@ -3696,8 +3694,15 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
 
 static inline ULONG alert_spin_get_max_ticks( void )
 {
-    if (__builtin_expect( __atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) != 2, 0 ))
+    LONG state = __atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE );
+    if (__builtin_expect( state != 2, 0 ))
+    {
+        if (state == 1)
+            return 0;
         alert_spin_init_slow();
+        if (__atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) != 2)
+            return 0;
+    }
     if (__builtin_expect( alert_simulate_sched_quantum, 0 ))
         return 0;
     return alert_spin_max_ticks;
@@ -4076,13 +4081,18 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                     if (target < alert_spin_min_ticks) target = alert_spin_min_ticks;
                     if (target > max_ticks) target = max_ticks;
                     entry->f.spin_ticks = target;
+                    entry->f.ewma_ticks = (ULONG)total_wait;
                     entry->f.miss_streak = 1;
                 }
                 else
                 {
                     if (entry->f.miss_streak < 255) entry->f.miss_streak++;
                     if (entry->f.miss_streak == 1)
+                    {
                         entry->f.spin_ticks >>= 1;
+                        if (entry->f.spin_ticks < alert_spin_min_ticks)
+                            entry->f.spin_ticks = alert_spin_min_ticks;
+                    }
                     else
                     {
                         entry->f.spin_ticks = 0;
