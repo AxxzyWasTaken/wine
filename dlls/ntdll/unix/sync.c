@@ -3639,11 +3639,7 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
 
     if (!__atomic_compare_exchange_n( &alert_spin_init_state, &expected, 1, FALSE,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
-    {
-        while (__atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) == 1)
-            __asm__ volatile( "isb" );
         return;
-    }
 
     {
         const char *env = getenv( "WINE_ALERT_SPIN_US" );
@@ -3696,8 +3692,15 @@ static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
 
 static inline ULONG alert_spin_get_max_ticks( void )
 {
-    if (__builtin_expect( __atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) != 2, 0 ))
+    LONG state = __atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE );
+    if (__builtin_expect( state != 2, 0 ))
+    {
+        if (state == 1)
+            return 0;
         alert_spin_init_slow();
+        if (__atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) != 2)
+            return 0;
+    }
     if (__builtin_expect( alert_simulate_sched_quantum, 0 ))
         return 0;
     return alert_spin_max_ticks;
