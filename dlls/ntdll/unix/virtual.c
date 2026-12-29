@@ -97,6 +97,7 @@
 #include "winternl.h"
 #include "ddk/wdm.h"
 #include "wine/list.h"
+#include "wine/pe_image.h"
 #include "wine/rbtree.h"
 #include "unix_private.h"
 #include "wine/debug.h"
@@ -3619,8 +3620,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     IMAGE_DATA_DIRECTORY *imports, *dir;
     NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
     int i;
-    off_t pos;
-    struct stat st;
+    off_t pos, copy_pos = 0;
+    struct stat st, shared_st;
     char *header_end;
     char *ptr = view->base;
     SIZE_T header_size, header_map_size, total_size = view->size;
@@ -3682,6 +3683,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         goto done;
     }
 
+
+    /* copied sections come after the shared ones in the shared file */
+
+    if (shared_fd == -1 || fstat( shared_fd, &shared_st )) shared_st.st_size = 0;
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+        copy_pos += ROUND_SIZE( 0, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData,
+                                align_mask );
+    }
 
     /* map all the sections */
 
@@ -3745,6 +3757,18 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                         sec[i].Misc.VirtualSize, sec[i].Characteristics );
 
         if (!sec[i].PointerToRawData || !file_size) continue;
+
+        if (is_image_section_copied( &sec[i], image_info->image_charact ))
+        {
+            if (copy_pos + map_size <= shared_st.st_size &&
+                !map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, copy_pos,
+                                     VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE ))
+            {
+                copy_pos += map_size;
+                continue;
+            }
+            copy_pos += map_size;
+        }
 
         /* Note: if the section is not aligned properly map_file_into_view will magically
          *       fall back to read(), so we don't need to check anything here.

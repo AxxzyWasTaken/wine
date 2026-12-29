@@ -39,6 +39,7 @@
 #include "windef.h"
 #include "winternl.h"
 #include "ddk/wdm.h"
+#include "wine/pe_image.h"
 
 #include "file.h"
 #include "handle.h"
@@ -662,6 +663,31 @@ static int find_committed_range( struct memory_view *view, file_pos_t start, mem
     return 0;
 }
 
+/* copy the file data of a PE section to the temp file of a shared mapping */
+static int copy_section_data( int fd, int shared_fd, off_t read_pos, size_t size, off_t write_pos )
+{
+    static const size_t buffer_size = 0x100000;
+    char *buffer = malloc( buffer_size );
+    int ret = 0;
+
+    if (!buffer) return 0;
+    while (size)
+    {
+        long res = pread( fd, buffer, min( size, buffer_size ), read_pos );
+
+        if (!res && size < 0x200) break;  /* partial sector at EOF is not an error */
+        if (res <= 0) goto done;
+        if (pwrite( shared_fd, buffer, res, write_pos ) != res) goto done;
+        size -= res;
+        read_pos += res;
+        write_pos += res;
+    }
+    ret = 1;
+done:
+    free( buffer );
+    return ret;
+}
+
 /* allocate and fill the temp file for a shared PE image mapping */
 static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd,
                                  IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
@@ -669,25 +695,32 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
     struct shared_map *shared;
     struct file *file;
     unsigned int i;
-    mem_size_t total_size;
-    size_t file_size, map_size, max_size;
-    off_t shared_pos, read_pos, write_pos;
-    char *buffer = NULL;
+    mem_size_t total_size, shared_size;
+    size_t file_size, map_size;
+    off_t shared_pos, read_pos;
     int shared_fd;
-    long toread;
+    /* ntdll can't map these with larger host pages, and it maps flat images as a whole */
+    int copy_sections = host_page_mask == page_mask &&
+                        !(mapping->image.image_flags & IMAGE_FLAGS_ImageMappedFlat);
 
     /* compute the total size of the shared mapping */
 
-    total_size = max_size = 0;
+    total_size = 0;
     for (i = 0; i < nb_sec; i++)
     {
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
         {
             get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
-            if (file_size > max_size) max_size = file_size;
             total_size += map_size;
         }
+    }
+    shared_size = total_size;
+    for (i = 0; copy_sections && i < nb_sec; i++)
+    {
+        if (!is_image_section_copied( &sec[i], mapping->image.image_charact )) continue;
+        get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+        total_size += map_size;
     }
     if (!total_size) return 1;  /* nothing to do */
 
@@ -695,10 +728,13 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
 
     /* create a temp file for the mapping */
 
-    if ((shared_fd = create_temp_file( total_size )) == -1) return 0;
+    if ((shared_fd = create_temp_file( total_size )) == -1)
+    {
+        if (shared_size) return 0;
+        clear_error();
+        return 1;
+    }
     if (!(file = create_file_for_fd( shared_fd, FILE_GENERIC_READ|FILE_GENERIC_WRITE, 0 ))) return 0;
-
-    if (!(buffer = malloc( max_size ))) goto error;
 
     /* copy the shared sections data into the temp file */
 
@@ -708,23 +744,21 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
         get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
-        write_pos = shared_pos;
+        if (sec[i].PointerToRawData && !copy_section_data( fd, shared_fd, read_pos, file_size, shared_pos ))
+            goto error;
         shared_pos += map_size;
-        if (!sec[i].PointerToRawData || !file_size) continue;
-        toread = file_size;
-        while (toread)
+    }
+    for (i = 0; copy_sections && i < nb_sec; i++)
+    {
+        if (!is_image_section_copied( &sec[i], mapping->image.image_charact )) continue;
+        get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+        if (!copy_section_data( fd, shared_fd, read_pos, file_size, shared_pos ))
         {
-            long res = pread( fd, buffer + file_size - toread, toread, read_pos );
-            if (!res && toread < 0x200)  /* partial sector at EOF is not an error */
-            {
-                file_size -= toread;
-                break;
-            }
-            if (res <= 0) goto error;
-            toread -= res;
-            read_pos += res;
+            /* ntdll reads the sections that aren't in the file */
+            if (ftruncate( shared_fd, shared_size )) goto error;
+            break;
         }
-        if (pwrite( shared_fd, buffer, file_size, write_pos ) != file_size) goto error;
+        shared_pos += map_size;
     }
 
     if (!(shared = alloc_object( &shared_map_ops ))) goto error;
@@ -732,12 +766,10 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
     shared->file = file;
     list_add_head( &shared_map_list, &shared->entry );
     mapping->shared = shared;
-    free( buffer );
     return 1;
 
  error:
     release_object( file );
-    free( buffer );
     return 0;
 }
 
