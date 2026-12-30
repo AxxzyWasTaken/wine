@@ -843,7 +843,7 @@ static void process_unwind_codes( BYTE *ptr, BYTE *end, ARM64_NT_CONTEXT *contex
         else if (*ptr < 0xde)  /* save_freg */
             restore_fpregs( 8 + ((val >> 6) & 0x7), 1, val & 0x3f, context, ptrs );
         else if (*ptr == 0xde)  /* save_freg_x */
-            restore_fpregs( 8 + ((val >> 5) & 0x7), 1, -(val & 0x3f) - 1, context, ptrs );
+            restore_fpregs( 8 + ((val >> 5) & 0x7), 1, -(val & 0x1f) - 1, context, ptrs );
         else if (*ptr == 0xe0)  /* alloc_l */
             context->Sp += 16 * ((ptr[1] << 16) + (ptr[2] << 8) + ptr[3]);
         else if (*ptr == 0xe1)  /* set_fp */
