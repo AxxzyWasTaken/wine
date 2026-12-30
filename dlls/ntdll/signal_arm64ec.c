@@ -1241,7 +1241,7 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT_ARM64EC *dispatch
     dispatch->ScopeIndex = 0;
     dispatch->ControlPc  = pc;
     dispatch->ControlPcIsUnwound = (context->ContextFlags & CONTEXT_UNWOUND_TO_CALL) != 0;
-    if (dispatch->ControlPcIsUnwound && RtlIsEcCode( pc )) pc -= 4;
+    if (dispatch->ControlPcIsUnwound && is_arm64ec_pc( pc, TRUE )) pc -= 4;
 
     nonvol_regs = (DISPATCHER_CONTEXT_NONVOLREG_ARM64 *)dispatch->NonVolatileRegisters;
     nonvol_regs->GpNvRegs[0]  = context->X19;
@@ -1658,7 +1658,7 @@ static void __attribute__((used)) unwind_entry_thunk( CONTEXT *context )
     CONTEXT unwind_context = *context;
     unwind_one_frame( &unwind_context );
     /* if the caller is emulated, we're in an entry thunk, so use the caller's context instead */
-    if (!RtlIsEcCode( unwind_context.Rip ))
+    if (!is_arm64ec_pc( unwind_context.Rip, TRUE ))
         memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
 }
 
@@ -1742,7 +1742,7 @@ static int __attribute__((used)) do_setjmpex( _JUMP_BUFFER *buf, UINT fpcr, UINT
     context.Rip = buf->Rip;
     memcpy( &context.Xmm6, &buf->Xmm6, 10 * sizeof(context.Xmm6) );
     unwind_one_frame( &context );
-    if (!RtlIsEcCode( context.Rip ))  /* caller is x64, use its context instead of the ARM one */
+    if (!is_arm64ec_pc( context.Rip, TRUE ))  /* caller is x64, use its context instead of the ARM one */
     {
         buf->Rbx = context.Rbx;
         buf->Rsp = context.Rsp;
@@ -2007,7 +2007,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
         if (dispatch.EstablisherFrame == (ULONG64)end_frame)
         {
             if (is_target_ec) break;
-            if (!RtlIsEcCode( dispatch.ControlPc )) break;
+            if (!is_arm64ec_pc( dispatch.ControlPc, dispatch.ControlPcIsUnwound )) break;
             /* we just crossed into x64 code, unwind one more frame */
         }
         *context = new_context.AMD64_Context;
@@ -2097,7 +2097,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
     for (i = 0; i < count; i++)
     {
         pc = context.Rip;
-        if ((context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) && RtlIsEcCode( pc )) pc -= 4;
+        if ((context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) && is_arm64ec_pc( pc, TRUE )) pc -= 4;
         func = RtlLookupFunctionEntry( pc, &base, &table );
         if (RtlVirtualUnwind2( UNW_FLAG_NHANDLER, base, pc, func, &context, NULL,
                                &data, &frame, NULL, NULL, NULL, &handler, 0 ))

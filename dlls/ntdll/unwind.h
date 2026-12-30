@@ -25,6 +25,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winnt.h"
+#include "rtlsupportapi.h"
 
 #if defined(__aarch64__) || defined(__arm64ec__)
 
@@ -249,6 +250,14 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
             memcpy( &xstate->YmmContext, &arm_ctx->V[16], sizeof(xstate->YmmContext) );
     }
 }
+
+#ifdef __arm64ec__
+static inline BOOL is_arm64ec_pc( ULONG_PTR pc, BOOL is_unwound )
+{
+    if (is_unwound) return pc >= 4 && !(pc & 3) && RtlIsEcCode( pc - 4 );
+    return RtlIsEcCode( pc );
+}
+#endif
 
 #endif /* __aarch64__ || __arm64ec__ */
 
