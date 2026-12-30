@@ -221,6 +221,14 @@ __ASM_GLOBAL_FUNC( call_seh_handler,
                    "ret" )
 
 
+static inline ULONG_PTR collided_unwind_pc( const DISPATCHER_CONTEXT_ARM64 *dispatch )
+{
+    ULONG_PTR pc = dispatch->ControlPc;
+    if (dispatch->ControlPcIsUnwound) pc -= 4;
+    return pc;
+}
+
+
 /**********************************************************************
  *           call_seh_handlers
  *
@@ -281,7 +289,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 break;
             case ExceptionCollidedUnwind:
                 RtlVirtualUnwind( UNW_FLAG_NHANDLER, dispatch.ImageBase,
-                                  dispatch.ControlPc, dispatch.FunctionEntry,
+                                  collided_unwind_pc( &dispatch ), dispatch.FunctionEntry,
                                   &context, &dispatch.HandlerData, &frame, NULL );
                 goto unwind_done;
             default:
@@ -310,7 +318,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 break;
             case ExceptionCollidedUnwind:
                 RtlVirtualUnwind( UNW_FLAG_NHANDLER, dispatch.ImageBase,
-                                  dispatch.ControlPc, dispatch.FunctionEntry,
+                                  collided_unwind_pc( &dispatch ), dispatch.FunctionEntry,
                                   &context, &dispatch.HandlerData, &frame, NULL );
                 teb_frame = teb_frame->Prev;
                 goto unwind_done;
@@ -557,7 +565,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
             case ExceptionCollidedUnwind:
                 new_context = *context;
                 RtlVirtualUnwind( UNW_FLAG_NHANDLER, dispatch.ImageBase,
-                                  dispatch.ControlPc, dispatch.FunctionEntry,
+                                  collided_unwind_pc( &dispatch ), dispatch.FunctionEntry,
                                   &new_context, &dispatch.HandlerData, &frame,
                                   NULL );
                 rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
@@ -588,7 +596,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                 case ExceptionCollidedUnwind:
                     new_context = *context;
                     RtlVirtualUnwind( UNW_FLAG_NHANDLER, dispatch.ImageBase,
-                                      dispatch.ControlPc, dispatch.FunctionEntry,
+                                      collided_unwind_pc( &dispatch ), dispatch.FunctionEntry,
                                       &new_context, &dispatch.HandlerData,
                                       &frame, NULL );
                     rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
