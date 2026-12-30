@@ -2525,16 +2525,17 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
 #ifdef __arm64ec__
     if (RtlIsEcCode( pc ))
     {
-        DWORD flags = context->ContextFlags & ~CONTEXT_UNWOUND_TO_CALL;
+        DWORD ctx_flags = context->ContextFlags & ~CONTEXT_UNWOUND_TO_CALL;
         ARM64_NT_CONTEXT arm_context;
         NTSTATUS status;
 
         if ((status = context_x64_to_arm( &arm_context, (ARM64EC_NT_CONTEXT *)context ))) return status;
         status = RtlVirtualUnwind2_arm64( type, base, pc, (ARM64_RUNTIME_FUNCTION *)function,
-                                          &arm_context, NULL, data, frame_ret, NULL,
+                                          &arm_context, mach_frame_unwound, data, frame_ret, NULL,
                                           limit_low, limit_high, handler_ret, flags );
-        context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_context, context->ContextFlags );
-        context->ContextFlags = flags | (arm_context.ContextFlags & CONTEXT_UNWOUND_TO_CALL);
+        if (!status)
+            context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_context,
+                                ctx_flags | (arm_context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) );
         return status;
     }
 #endif
@@ -2548,6 +2549,10 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
     {
         context->Rip = *(ULONG64 *)context->Rsp;
         context->Rsp += sizeof(ULONG64);
+#ifdef __arm64ec__
+        context->ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+#endif
+        if (mach_frame_unwound) *mach_frame_unwound = FALSE;
         if (type) *data = NULL;
         if (handler_ret) *handler_ret = NULL;
         return STATUS_SUCCESS;
@@ -2584,6 +2589,10 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
                 TRACE("inside epilog.\n");
                 interpret_epilog( (BYTE *)pc, context, ctx_ptr );
                 *frame_ret = info->frame_reg ? context->Rsp - 8 : frame;
+#ifdef __arm64ec__
+                context->ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+#endif
+                if (mach_frame_unwound) *mach_frame_unwound = FALSE;
                 if (handler_ret) *handler_ret = NULL;
                 return STATUS_SUCCESS;
             }
@@ -2663,8 +2672,16 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
         /* now pop return address */
         context->Rip = *(ULONG64 *)context->Rsp;
         context->Rsp += sizeof(ULONG64);
+#ifdef __arm64ec__
+        context->ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+#endif
     }
+#ifdef __arm64ec__
+    else
+        context->ContextFlags &= ~CONTEXT_UNWOUND_TO_CALL;
+#endif
 
+    if (mach_frame_unwound) *mach_frame_unwound = mach_frame;
     if (handler_ret) *handler_ret = NULL;
 
     if (!(info->flags & type)) return STATUS_SUCCESS;  /* no matching handler */
