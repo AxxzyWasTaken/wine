@@ -2724,7 +2724,7 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
     unsigned int i;
 
 #ifdef __arm64ec__
-    if (RtlIsEcCode( pc ))
+    if (is_arm64ec_pc( pc, ((const DISPATCHER_CONTEXT_ARM64EC *)dispatch)->ControlPcIsUnwound ))
         return __C_specific_handler_arm64( rec, frame, (ARM64_NT_CONTEXT *)context,
                                            (DISPATCHER_CONTEXT_ARM64 *)dispatch );
 #endif
