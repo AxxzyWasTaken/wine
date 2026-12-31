@@ -5129,6 +5129,10 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     }
     else
     {
+#ifdef MADV_NOHUGEPAGE
+        /* Keep demand-paged kernel stacks from faulting THP/mTHP folios on shallow threads. */
+        madvise( view->base, view->size, MADV_NOHUGEPAGE );
+#endif
         /* setup kernel stack no access guard page */
         set_page_vprot( view->base, kernel_stack_guard_size, VPROT_COMMITTED | VPROT_READ );
         mprotect_range( view->base, kernel_stack_guard_size, 0, 0 );
